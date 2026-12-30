@@ -13,9 +13,9 @@
     <key>CFBundlePackageType</key>
     <string>KEXT</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>IOKitPersonalities</key>
     <dict>
         <key>RTX30MetalDriver</key>
@@ -24,15 +24,19 @@
             <string>com.rtx30metal.driver.RTX30MetalDriver</string>
             <key>IOClass</key>
             <string>RTX30MetalDriver</string>
-            <key>IOPCIMatch</key>
+            <key>IOMatchCategory</key>
+            <string>RTX30MetalDriver</string>
+            <key>IOProviderClass</key>
+            <string>IOPCIDevice</string>
+            <key>IOUserClientClass</key>
+            <string>RTX30MetalUserClient</string>
             <!-- SAFETY: do not attach to your active display GPU on a non-disposable machine.
                  Confirm exact device ID, then enable ONE entry manually.
                  Format: 0xXXXXXXXX (device<<16 | vendor)
                  Example (RTX 3060 GA106 Lite): 0x250410de
                  Full list: 0x250410de 0x250310de 0x248710de 0x248610de 0x248410de 0x248210de 0x220610de 0x220810de 0x220410de -->
+            <key>IOPCIMatch</key>
             <string>0x00000000</string>
-            <key>IOProviderClass</key>
-            <string>IOPCIDevice</string>
         </dict>
     </dict>
     <key>OSBundleLibraries</key>
@@ -40,6 +44,8 @@
         <key>com.apple.kpi.iokit</key>
         <string>9.0.0</string>
         <key>com.apple.kpi.libkern</key>
+        <string>9.0.0</string>
+        <key>com.apple.kpi.mach</key>
         <string>9.0.0</string>
         <key>com.apple.iokit.IOPCIFamily</key>
         <string>2.9</string>

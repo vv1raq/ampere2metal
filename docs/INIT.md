@@ -44,6 +44,8 @@ cargo run --manifest-path runtime/Cargo.toml --bin rtx30-init
 - `driver/rtx30_ids.h` - PCI IDs
 - `driver/rtx30_regs.h` - register offsets + allowlist
 - `driver/RTX30MetalDriver.*` - staged read-only probe/init skeleton
+- `driver/RTX30MetalUserClient.*` - IOUserClient (read-only external methods)
+- `driver/RTX30UserClientShared.h` - kernel/user ABI
 
 ## Safety gate before real hardware reads
 
