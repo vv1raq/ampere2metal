@@ -1,12 +1,12 @@
 #ifndef RTX30_USER_CLIENT_SHARED_H
 #define RTX30_USER_CLIENT_SHARED_H
 
-/* Kernel <-> user ABI. Every operation is read-only. */
+/* Kernel <-> user ABI. Writes and memory allocation need boot-arg rtx30_write=1. */
 #include <stdint.h>
 
 #define RTX30_DRIVER_NAME     "RTX30MetalDriver"
-#define RTX30_DRIVER_VERSION  "0.4.0"
-#define RTX30_ABI_VERSION     4u
+#define RTX30_DRIVER_VERSION  "0.5.0"
+#define RTX30_ABI_VERSION     5u
 #define RTX30_MAX_BARS        6
 #define RTX30_VBIOS_CHUNK     1024u
 
@@ -18,12 +18,21 @@ enum RTX30UserClientMethod {
     kRTX30UCReadPciConfig32, /* in/out: RTX30RegValue */
     kRTX30UCGetChipInfo,     /* out: RTX30ChipInfo */
     kRTX30UCReadVbios,       /* scalar in: offset; out: RTX30VbiosChunk */
+    kRTX30UCWriteReg32,      /* in: RTX30RegValue */
+    kRTX30UCVramAlloc,       /* scalar in: size; scalar out: address */
+    kRTX30UCVramFree,        /* scalar in: address */
+    kRTX30UCVramRead,        /* in/out: RTX30VramChunk */
+    kRTX30UCVramWrite,       /* in: RTX30VramChunk */
+    kRTX30UCDmaAlloc,        /* scalar in: size; scalar out: handle, bus address */
+    kRTX30UCDmaFree,         /* scalar in: handle */
     kRTX30UCMethodCount
 };
 
 typedef struct {
     uint32_t abi_version;
     uint32_t num_clients;
+    uint32_t write_enabled;
+    uint32_t gfw_ready;
     uint64_t bar0_length;
     char     version[16];
 } RTX30DriverStatus;
@@ -64,5 +73,16 @@ typedef struct {
     uint32_t reserved;
     uint8_t  data[RTX30_VBIOS_CHUNK];
 } RTX30VbiosChunk;
+
+#define RTX30_VRAM_CHUNK 1024u
+#define RTX30_MAX_DMA    16
+
+typedef struct {
+    uint64_t address;         /* start of an allocation owned by the caller */
+    uint64_t offset;          /* 4-byte aligned, inside that allocation */
+    uint32_t length;          /* 4-byte aligned, <= RTX30_VRAM_CHUNK */
+    uint32_t reserved;
+    uint8_t  data[RTX30_VRAM_CHUNK];
+} RTX30VramChunk;
 
 #endif

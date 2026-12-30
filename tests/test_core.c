@@ -31,9 +31,77 @@ static void put_image(uint32_t at, uint16_t units, int last)
     w16(at + 0x34, last ? 0x80 : 0);
 }
 
+/* VRAM emulation: PRAMIN accesses go to whatever the window selects. */
+#define VRAM_LEN 0x40000u
+static uint8_t vram[VRAM_LEN];
+static uint32_t mem_rd(void *ctx, uint32_t off)
+{
+    uint32_t v, win;
+    if (off >= NV_PRAMIN_BASE && off < NV_PRAMIN_BASE + NV_PRAMIN_SIZE) {
+        memcpy(&win, bar + NV_PBUS_BAR0_WINDOW, 4);
+        memcpy(&v, vram + ((uint64_t)win << 16) + off - NV_PRAMIN_BASE, 4);
+        return v;
+    }
+    return rd(ctx, off);
+}
+static void mem_wr(void *ctx, uint32_t off, uint32_t v)
+{
+    uint32_t win;
+    (void)ctx;
+    if (off >= NV_PRAMIN_BASE && off < NV_PRAMIN_BASE + NV_PRAMIN_SIZE) {
+        memcpy(&win, bar + NV_PBUS_BAR0_WINDOW, 4);
+        memcpy(vram + ((uint64_t)win << 16) + off - NV_PRAMIN_BASE, &v, 4);
+        return;
+    }
+    w32(off, v);
+}
+
+static void test_memory(void)
+{
+    rtx30_io ro = { .read32 = mem_rd, .length = BAR_LEN };
+    rtx30_io rw = { .read32 = mem_rd, .write32 = mem_wr, .length = BAR_LEN };
+    static rtx30_heap h;
+    uint8_t in[32], out[32];
+    uint64_t a, b, c;
+    uint32_t i, win;
+    int me, other;
+
+    assert(rtx30_mmio_write(&ro, 0x200, 1) == RTX30_E_DENIED);
+    assert(rtx30_mmio_write(&rw, 0x201, 1) == RTX30_E_ARG);
+    assert(rtx30_mmio_write(&rw, BAR_LEN, 1) == RTX30_E_RANGE);
+
+    assert(rtx30_wait_gfw(&rw, 0) == RTX30_E_TIMEOUT);
+    w32(NV_GFW_BOOT_PLM, 1);
+    w32(NV_GFW_BOOT_PROGRESS, 0xff);
+    assert(rtx30_wait_gfw(&rw, 0) == RTX30_OK);
+
+    for (i = 0; i < sizeof(in); i++)
+        in[i] = (uint8_t)(i + 1);
+    w32(NV_PBUS_BAR0_WINDOW, 7);
+    /* crosses a 64 KiB window boundary */
+    assert(rtx30_vram_copy(&rw, VRAM_LEN, 0xfff0, in, 32, 1) == RTX30_OK);
+    assert(!memcmp(vram + 0xfff0, in, 32));
+    assert(rtx30_vram_copy(&rw, VRAM_LEN, 0xfff0, out, 32, 0) == RTX30_OK);
+    assert(!memcmp(in, out, 32));
+    memcpy(&win, bar + NV_PBUS_BAR0_WINDOW, 4);
+    assert(win == 7); /* restored */
+    assert(rtx30_vram_copy(&rw, VRAM_LEN, VRAM_LEN - 4, in, 8, 1) == RTX30_E_RANGE);
+    assert(rtx30_vram_copy(&ro, VRAM_LEN, 0, in, 4, 0) == RTX30_E_DENIED);
+
+    rtx30_heap_init(&h, 0x100000, 0x40000);
+    assert(rtx30_heap_alloc(&h, 1, &me, &a) == RTX30_OK && a == 0x100000);
+    assert(rtx30_heap_alloc(&h, 0x20000, &other, &b) == RTX30_OK && b == 0x110000);
+    assert(rtx30_heap_alloc(&h, 0x10000, &me, &c) == RTX30_OK && c == 0x130000);
+    assert(rtx30_heap_alloc(&h, 1, &me, &a) == RTX30_E_NOMEM);
+    assert(rtx30_heap_free(&h, b, &me) == RTX30_E_ARG); /* not the owner */
+    rtx30_heap_free_owner(&h, &me);
+    assert(rtx30_heap_free(&h, b, &other) == RTX30_OK);
+    assert(h.count == 1 && h.blocks[0].size == 0x40000);
+}
+
 int main(void)
 {
-    rtx30_io io = { rd, 0, BAR_LEN };
+    rtx30_io io = { .read32 = rd, .length = BAR_LEN };
     rtx30_chip chip;
     rtx30_vbios vb;
     uint64_t v64;
@@ -96,6 +164,8 @@ int main(void)
     /* hostile directory offset must not wrap */
     w32(P + 0x100, 0xfffff000);
     assert(rtx30_vbios_locate(&io, &vb) == RTX30_E_NO_VBIOS);
+
+    test_memory();
 
     free(bar);
     puts("core tests: OK");

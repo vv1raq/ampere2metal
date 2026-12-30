@@ -1,19 +1,29 @@
-# RTX30MetalDriver 0.4.0: read-only bring-up
+# RTX30MetalDriver 0.5.0
 
-Does: PCI attach, BAR0 mapping, GA10x identification, VRAM size, PTIMER, VBIOS
-dump from PROM, administrator-only user client.
+| Feature | Default | boot-arg `rtx30_write=1` |
+|---|---|---|
+| Chip ID, VRAM size, PTIMER, VBIOS | yes | yes |
+| MMIO read | allowlist | any aligned BAR0 offset |
+| MMIO write | no | yes, unfiltered |
+| VRAM alloc / read / write (PRAMIN) | no | yes |
+| DMA system memory buffers | no | yes |
 
-Does not: write MMIO or PCI config, load firmware (GSP), use DMA or interrupts,
-submit commands, or provide Metal acceleration.
+Initialisation waits for the card's own firmware (GFW) before using VRAM.
+The heap skips the first 256 MiB and last 512 MiB of VRAM (a chosen safety
+margin, not a documented boundary).
 
-Status: portable core is unit-tested (`make test`). The IOKit layer has **not**
-been compiled against a real KDK or run on hardware.
+Not implemented: GPU page tables, interrupts, GSP firmware, channels, compute,
+Metal.
+
+Status: `make test` covers the portable core on an emulated BAR0. The IOKit
+layer has **not** been built against a KDK or run on hardware.
+
+Use only a disposable machine and a GPU that drives no display.
 
     make test
-    make kext DEVICE_ID=0x250410de   # your card's device ID + vendor 10de
+    make kext DEVICE_ID=0x250410de
     make ctl
     sudo ./build/rtx30_ctl chip
-    sudo ./build/rtx30_ctl vbios gpu.rom
-
-If PROM is unreadable, the driver reports no VBIOS: disabling the ROM shadow
-needs a config write, which this stage does not do.
+    sudo ./build/rtx30_ctl vram-test
+    sudo ./build/rtx30_ctl dma-test
+    sudo ./build/rtx30_ctl write <offset> <value>

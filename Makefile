@@ -31,7 +31,7 @@ all: runtime
 
 test:
 	@mkdir -p build
-	$(CC) -std=c11 -Wall -Wextra -Werror tests/test_core.c driver/core/rtx30_core.c -o build/test_core
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/test_core.c driver/core/rtx30_core.c driver/core/rtx30_mem.c -o build/test_core
 	./build/test_core
 
 runtime:
@@ -72,10 +72,11 @@ kext:
 	$(CXX) $(KEXT_CXXFLAGS) -c driver/RTX30MetalDriver.cpp -o build/RTX30MetalDriver.o
 	$(CXX) $(KEXT_CXXFLAGS) -c driver/RTX30MetalUserClient.cpp -o build/RTX30MetalUserClient.o
 	$(CC) $(KEXT_CFLAGS) -c driver/core/rtx30_core.c -o build/rtx30_core.o
+	$(CC) $(KEXT_CFLAGS) -c driver/core/rtx30_mem.c -o build/rtx30_mem.o
 	$(CC) $(KEXT_CFLAGS) -c driver/kmod_info.c -o build/kmod_info.o
 	$(CXX) $(KEXT_CXXFLAGS) -nostdlib -Xlinker -kext \
 		-o $(KEXT_MACOS)/$(KEXT_NAME) \
-		build/RTX30MetalDriver.o build/RTX30MetalUserClient.o build/rtx30_core.o build/kmod_info.o \
+		build/RTX30MetalDriver.o build/RTX30MetalUserClient.o build/rtx30_core.o build/rtx30_mem.o build/kmod_info.o \
 		$(KEXT_LDFLAGS)
 	cp driver/Info.plist $(KEXT_CONTENTS)/Info.plist
 	plutil -replace IOKitPersonalities.RTX30MetalDriver.IOPCIMatch -string "$(DEVICE_ID)" $(KEXT_CONTENTS)/Info.plist

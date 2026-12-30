@@ -4,7 +4,7 @@
 /*
  * GA10x BAR0 registers used during read-only bring-up.
  * Cross-checked against Linux nouveau (nvkm) sources.
- * Nothing here is ever written.
+ * Only NV_PBUS_BAR0_WINDOW and PRAMIN are written by the driver itself.
  */
 #include <stdint.h>
 
@@ -14,6 +14,12 @@
 #define NV_PTIMER_TIME_0           0x00009400u
 #define NV_PTIMER_TIME_1           0x00009410u
 #define NV_GA102_VIDMEM_SIZE_MB    0x001183a4u /* nouveau: ga102_fb_vidmem_size */
+
+#define NV_PBUS_BAR0_WINDOW        0x00001700u /* VRAM address >> 16, target 0 = vidmem */
+#define NV_PRAMIN_BASE             0x00700000u
+#define NV_PRAMIN_SIZE             0x00100000u
+#define NV_GFW_BOOT_PLM            0x00118128u /* bit 0: progress is readable */
+#define NV_GFW_BOOT_PROGRESS       0x00118234u /* low byte 0xff = complete */
 
 #define NV_PROM_BASE               0x00300000u
 #define NV_PROM_SIZE               0x00100000u

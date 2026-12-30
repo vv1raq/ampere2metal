@@ -13,6 +13,13 @@ const IOExternalMethodDispatch RTX30MetalUserClient::sMethods[kRTX30UCMethodCoun
     { &RTX30MetalUserClient::sConfig, 0, sizeof(RTX30RegValue), 0, sizeof(RTX30RegValue) },
     { &RTX30MetalUserClient::sChip,   0, 0, 0, sizeof(RTX30ChipInfo) },
     { &RTX30MetalUserClient::sVbios,  1, 0, 0, sizeof(RTX30VbiosChunk) },
+    { &RTX30MetalUserClient::sWrite,     0, sizeof(RTX30RegValue), 0, 0 },
+    { &RTX30MetalUserClient::sVramAlloc, 1, 0, 1, 0 },
+    { &RTX30MetalUserClient::sVramFree,  1, 0, 0, 0 },
+    { &RTX30MetalUserClient::sVramRead,  0, sizeof(RTX30VramChunk), 0, sizeof(RTX30VramChunk) },
+    { &RTX30MetalUserClient::sVramWrite, 0, sizeof(RTX30VramChunk), 0, 0 },
+    { &RTX30MetalUserClient::sDmaAlloc,  1, 0, 2, 0 },
+    { &RTX30MetalUserClient::sDmaFree,   1, 0, 0, 0 },
 };
 
 bool RTX30MetalUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type)
@@ -36,7 +43,7 @@ bool RTX30MetalUserClient::start(IOService *provider)
 void RTX30MetalUserClient::stop(IOService *provider)
 {
     if (fDriver)
-        fDriver->clientClosed();
+        fDriver->clientClosed(this);
     super::stop(provider);
 }
 
@@ -108,4 +115,57 @@ IOReturn RTX30MetalUserClient::sChip(OSObject *t, void *, IOExternalMethodArgume
 IOReturn RTX30MetalUserClient::sVbios(OSObject *t, void *, IOExternalMethodArguments *args)
 {
     return DRIVER(t)->readVbios(args->scalarInput[0], OUT(RTX30VbiosChunk));
+}
+
+IOReturn RTX30MetalUserClient::sWrite(OSObject *t, void *, IOExternalMethodArguments *args)
+{
+    return DRIVER(t)->writeReg(static_cast<const RTX30RegValue *>(args->structureInput));
+}
+
+IOReturn RTX30MetalUserClient::sVramAlloc(OSObject *t, void *, IOExternalMethodArguments *args)
+{
+    return DRIVER(t)->vramAlloc(args->scalarInput[0], t, &args->scalarOutput[0]);
+}
+
+IOReturn RTX30MetalUserClient::sVramFree(OSObject *t, void *, IOExternalMethodArguments *args)
+{
+    return DRIVER(t)->vramFree(args->scalarInput[0], t);
+}
+
+IOReturn RTX30MetalUserClient::sVramRead(OSObject *t, void *, IOExternalMethodArguments *args)
+{
+    RTX30VramChunk *out = OUT(RTX30VramChunk);
+    *out = *static_cast<const RTX30VramChunk *>(args->structureInput);
+    bzero(out->data, sizeof(out->data));
+    return DRIVER(t)->vramCopy(out, t, false);
+}
+
+IOReturn RTX30MetalUserClient::sVramWrite(OSObject *t, void *, IOExternalMethodArguments *args)
+{
+    /* IOKit's input buffer is const; the core only reads it when writing VRAM. */
+    auto *in = static_cast<const RTX30VramChunk *>(args->structureInput);
+    return DRIVER(t)->vramCopy(const_cast<RTX30VramChunk *>(in), t, true);
+}
+
+IOReturn RTX30MetalUserClient::sDmaAlloc(OSObject *t, void *, IOExternalMethodArguments *args)
+{
+    return DRIVER(t)->dmaAlloc(args->scalarInput[0], t,
+                               &args->scalarOutput[0], &args->scalarOutput[1]);
+}
+
+IOReturn RTX30MetalUserClient::sDmaFree(OSObject *t, void *, IOExternalMethodArguments *args)
+{
+    return DRIVER(t)->dmaFree(args->scalarInput[0], t);
+}
+
+IOReturn RTX30MetalUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
+                                                   IOMemoryDescriptor **memory)
+{
+    if (isInactive() || !fDriver)
+        return kIOReturnNotAttached;
+    *memory = fDriver->dmaCopyDescriptor(type, this);
+    if (!*memory)
+        return kIOReturnBadArgument;
+    *options = 0;
+    return kIOReturnSuccess;
 }

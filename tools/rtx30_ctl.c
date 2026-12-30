@@ -14,7 +14,8 @@
  *   ./build/rtx30_ctl read <hex_offset>
  *   (run with sudo: the driver accepts administrators only)
  *
- * SAFETY: read-only. The driver only accepts allowlisted MMIO register offsets.
+ * write, vram-test and dma-test need boot-arg rtx30_write=1. A wrong MMIO
+ * write can hang the GPU or panic the machine.
  */
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -30,7 +31,7 @@
 
 static void usage(const char *argv0) {
     fprintf(stderr,
-            "Usage: %s <status|info|bars|chip|vbios|read|cfg32> [arg]\n"
+            "Usage: %s <status|info|bars|chip|vbios|read|write|vram-test|dma-test|cfg32> [args]\n"
             "\n"
             "Commands:\n"
             "  chip          Chipset, VRAM size, timer, VBIOS\n"
@@ -78,8 +79,8 @@ static int call_out(io_connect_t conn, uint32_t sel, const uint64_t *scalar,
 static int cmd_status(io_connect_t conn) {
     RTX30DriverStatus st;
     if (call_out(conn, kRTX30UCGetStatus, NULL, &st, sizeof(st))) return 1;
-    printf("version %s, abi %u, BAR0 0x%llx, clients %u\n", st.version, st.abi_version,
-           (unsigned long long)st.bar0_length, st.num_clients);
+    printf("version %s, abi %u, BAR0 0x%llx, clients %u, write %u, gfw %u\n", st.version, st.abi_version,
+           (unsigned long long)st.bar0_length, st.num_clients, st.write_enabled, st.gfw_ready);
     return 0;
 }
 
@@ -132,6 +133,74 @@ fail:
     if (f) fclose(f);
     fprintf(stderr, "error: VBIOS dump failed\n");
     return 1;
+}
+
+static int cmd_write(io_connect_t conn, const char *off, const char *val) {
+    if (!off || !val) { fprintf(stderr, "error: write <offset> <value>\n"); return 2; }
+    char *e1 = NULL, *e2 = NULL;
+    unsigned long long o = strtoull(off, &e1, 0), v = strtoull(val, &e2, 0);
+    if (!*off || !*val || *e1 || *e2 || o > 0xffffffffULL || v > 0xffffffffULL) {
+        fprintf(stderr, "error: invalid number\n");
+        return 2;
+    }
+    RTX30RegValue in = { (uint32_t)o, (uint32_t)v };
+    kern_return_t kr = IOConnectCallStructMethod(conn, kRTX30UCWriteReg32,
+                                                 &in, sizeof(in), NULL, NULL);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "error: write failed: 0x%x (%s)\n", kr, mach_error_string(kr));
+        return 1;
+    }
+    return 0;
+}
+
+static int cmd_vramtest(io_connect_t conn) {
+    uint64_t size = 0x10000, addr = 0;
+    uint32_t count = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, kRTX30UCVramAlloc, &size, 1, &addr, &count);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "error: VRAM alloc: %s\n", mach_error_string(kr));
+        return 1;
+    }
+    int bad = 0;
+    for (uint64_t off = 0; off < size && !bad; off += RTX30_VRAM_CHUNK) {
+        RTX30VramChunk w, r;
+        memset(&w, 0, sizeof(w));
+        w.address = addr;
+        w.offset = off;
+        w.length = RTX30_VRAM_CHUNK;
+        for (uint32_t i = 0; i < RTX30_VRAM_CHUNK; i++)
+            w.data[i] = (uint8_t)((off + i) * 31 + 7);
+        size_t n = sizeof(r);
+        bad = IOConnectCallStructMethod(conn, kRTX30UCVramWrite, &w, sizeof(w), NULL, NULL) != KERN_SUCCESS ||
+              IOConnectCallStructMethod(conn, kRTX30UCVramRead, &w, sizeof(w), &r, &n) != KERN_SUCCESS ||
+              memcmp(w.data, r.data, RTX30_VRAM_CHUNK) != 0;
+    }
+    IOConnectCallScalarMethod(conn, kRTX30UCVramFree, &addr, 1, NULL, NULL);
+    printf("VRAM 64 KiB at 0x%llx: %s\n", (unsigned long long)addr, bad ? "FAIL" : "OK");
+    return bad;
+}
+
+static int cmd_dmatest(io_connect_t conn) {
+    uint64_t size = 0x4000, out[2] = {0, 0};
+    uint32_t count = 2;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, kRTX30UCDmaAlloc, &size, 1, out, &count);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "error: DMA alloc: %s\n", mach_error_string(kr));
+        return 1;
+    }
+    mach_vm_address_t ptr = 0;
+    mach_vm_size_t len = 0;
+    int bad = 1;
+    kr = IOConnectMapMemory64(conn, (uint32_t)out[0], mach_task_self(), &ptr, &len, kIOMapAnywhere);
+    if (kr == KERN_SUCCESS && len >= size) {
+        volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)ptr;
+        p[0] = 0x12345678;
+        bad = p[0] != 0x12345678;
+        IOConnectUnmapMemory64(conn, (uint32_t)out[0], mach_task_self(), ptr);
+    }
+    IOConnectCallScalarMethod(conn, kRTX30UCDmaFree, &out[0], 1, NULL, NULL);
+    printf("DMA 16 KiB, bus address 0x%llx: %s\n", (unsigned long long)out[1], bad ? "FAIL" : "OK");
+    return bad;
 }
 
 static int cmd_read(io_connect_t conn, const char *offsetStr) {
@@ -222,6 +291,12 @@ int main(int argc, char **argv) {
         rc = cmd_chip(conn);
     } else if (strcmp(cmd, "vbios") == 0) {
         rc = cmd_vbios(conn, argc >= 3 ? argv[2] : NULL);
+    } else if (strcmp(cmd, "write") == 0) {
+        rc = cmd_write(conn, argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
+    } else if (strcmp(cmd, "vram-test") == 0) {
+        rc = cmd_vramtest(conn);
+    } else if (strcmp(cmd, "dma-test") == 0) {
+        rc = cmd_dmatest(conn);
     } else if (strcmp(cmd, "read") == 0) {
         rc = cmd_read(conn, argc >= 3 ? argv[2] : NULL);
     } else if (strcmp(cmd, "cfg32") == 0) {
