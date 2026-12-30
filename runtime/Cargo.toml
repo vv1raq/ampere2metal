@@ -1,0 +1,13 @@
+[package]
+name = "rtx30-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Experimental Metal-facing runtime stub for RTX 30xx on macOS (no Vulkan translation layer)"
+license = "TBD"
+publish = false
+
+[lib]
+name = "rtx30_runtime"
+path = "src/lib.rs"
+
+[dependencies]

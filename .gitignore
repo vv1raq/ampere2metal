@@ -1,12 +1,29 @@
+# macOS
 .DS_Store
-/build/
-/dist/
-/DerivedData/
-xcuserdata/
-*.xcuserstate
-*.swp
-*.swo
+.AppleDouble
+.LSOverride
+
+# Build artifacts
+build/
+dist/
 *.o
-*.a
-*.dylib
+*.dSYM/
+*.kext/
+*.dext/
+
+# Xcode
+DerivedData/
+*.xcworkspace/
+*.xcuserstate
+xcuserdata/
+
+# Logs
 *.log
+
+# Local scratch
+/tmp/
+.scratch/
+
+# Rust
+/runtime/target/
+**/target/
