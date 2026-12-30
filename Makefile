@@ -33,6 +33,8 @@ test:
 	@mkdir -p build
 	$(CC) -std=c11 -Wall -Wextra -Werror tests/test_core.c driver/core/rtx30_core.c driver/core/rtx30_mem.c -o build/test_core
 	./build/test_core
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/test_pushbuf.c gpu/rtx30_pushbuf.c -o build/test_pushbuf
+	./build/test_pushbuf
 
 runtime:
 	$(CARGO) check --manifest-path runtime/Cargo.toml
