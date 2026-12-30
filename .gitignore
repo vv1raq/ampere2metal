@@ -1,0 +1,12 @@
+.DS_Store
+/build/
+/dist/
+/DerivedData/
+xcuserdata/
+*.xcuserstate
+*.swp
+*.swo
+*.o
+*.a
+*.dylib
+*.log
