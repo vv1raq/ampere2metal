@@ -1,388 +1,241 @@
 #include "RTX30MetalDriver.hpp"
-#include "RTX30MetalUserClient.hpp"
 #include "rtx30_ids.h"
-#include "rtx30_regs.h"
 
 #include <IOKit/IOLib.h>
 #include <libkern/OSAtomic.h>
-#include <string.h>
 
+#define super IOService
 OSDefineMetaClassAndStructors(RTX30MetalDriver, IOService);
 
-bool RTX30MetalDriver::init(OSDictionary *dictionary) {
-    if (!IOService::init(dictionary)) {
-        return false;
+#define LOG(fmt, ...) IOLog("RTX30MetalDriver: " fmt "\n", ##__VA_ARGS__)
+
+static IOReturn toIOReturn(int rc)
+{
+    switch (rc) {
+    case RTX30_OK:            return kIOReturnSuccess;
+    case RTX30_E_ARG:
+    case RTX30_E_RANGE:       return kIOReturnBadArgument;
+    case RTX30_E_DENIED:      return kIOReturnNotPermitted;
+    case RTX30_E_UNSUPPORTED: return kIOReturnUnsupported;
+    case RTX30_E_NO_VBIOS:    return kIOReturnNotFound;
+    default:                  return kIOReturnIOError;
     }
-    fPCIDevice = nullptr;
-    fBAR0Map = nullptr;
+}
+
+bool RTX30MetalDriver::init(OSDictionary *dictionary)
+{
+    if (!super::init(dictionary))
+        return false;
+    fPCI = nullptr;
+    fBAR0 = nullptr;
     fNumClients = 0;
-    IOLog("RTX30MetalDriver: init\n");
+    fLock = IOLockAlloc();
+    return fLock != nullptr;
+}
+
+void RTX30MetalDriver::free(void)
+{
+    if (fLock) {
+        IOLockFree(fLock);
+        fLock = nullptr;
+    }
+    super::free();
+}
+
+uint32_t RTX30MetalDriver::mmioRead(void *ctx, uint32_t offset)
+{
+    auto *self = static_cast<RTX30MetalDriver *>(ctx);
+    auto *base = reinterpret_cast<volatile const uint8_t *>(self->fBAR0->getVirtualAddress());
+    return OSReadLittleInt32(base, offset);
+}
+
+bool RTX30MetalDriver::attach_hardware(void)
+{
+    uint16_t vendor = fPCI->configRead16(kIOPCIConfigVendorID);
+    uint16_t device = fPCI->configRead16(kIOPCIConfigDeviceID);
+    if (vendor != NVIDIA_PCI_VENDOR_ID || !rtx30_device_name(device)) {
+        LOG("unsupported device %04x:%04x", vendor, device);
+        return false;
+    }
+    /* Read-only policy: never enable memory decoding ourselves. */
+    if (!(fPCI->configRead16(kIOPCIConfigCommand) & kIOPCICommandMemorySpace)) {
+        LOG("memory space is disabled; refusing to touch BAR0");
+        return false;
+    }
+    fBAR0 = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0,
+                                              kIOMapReadOnly | kIOMapInhibitCache);
+    if (!fBAR0) {
+        LOG("BAR0 map failed");
+        return false;
+    }
+    fIO.read32 = &RTX30MetalDriver::mmioRead;
+    fIO.ctx = this;
+    fIO.length = fBAR0->getLength();
+
+    int rc = rtx30_identify(&fIO, &fChip);
+    if (rc != RTX30_OK) {
+        LOG("chip identification failed (%d)", rc);
+        return false;
+    }
+    LOG("%s: %s rev %02x, BOOT_0=%08x", rtx30_device_name(device),
+        rtx30_chipset_name(fChip.chipset), fChip.revision, fChip.boot0);
+
+    if (rtx30_vbios_locate(&fIO, &fVbios) == RTX30_OK) {
+        LOG("VBIOS at PROM+0x%x, %u bytes, %u images",
+            fVbios.prom_offset, fVbios.size, fVbios.image_count);
+    } else {
+        bzero(&fVbios, sizeof(fVbios));
+        LOG("VBIOS not readable from PROM (ROM shadow may be active)");
+    }
     return true;
 }
 
-void RTX30MetalDriver::free(void) {
-    IOLog("RTX30MetalDriver: free\n");
-    IOService::free();
+void RTX30MetalDriver::release_hardware(void)
+{
+    IOLockLock(fLock);
+    OSSafeReleaseNULL(fBAR0);
+    if (fPCI) {
+        fPCI->close(this);
+        OSSafeReleaseNULL(fPCI);
+    }
+    IOLockUnlock(fLock);
 }
 
-IOService *RTX30MetalDriver::probe(IOService *provider, SInt32 *score) {
-    IOService *res = IOService::probe(provider, score);
-    if (!res) {
-        return nullptr;
+bool RTX30MetalDriver::start(IOService *provider)
+{
+    if (!super::start(provider))
+        return false;
+
+    fPCI = OSDynamicCast(IOPCIDevice, provider);
+    if (fPCI) {
+        fPCI->retain();
+        if (!fPCI->open(this))
+            OSSafeReleaseNULL(fPCI);
     }
-
-    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
-    if (!pci) {
-        return nullptr;
-    }
-
-    UInt16 vendor = pci->configRead16(kIOPCIConfigVendorID);
-    UInt16 device = pci->configRead16(kIOPCIConfigDeviceID);
-    if (vendor != NVIDIA_PCI_VENDOR_ID) {
-        return nullptr;
-    }
-
-    IOLog("RTX30MetalDriver: probe matched NVIDIA device 0x%04x (%s)\n",
-          device, rtx30_device_name(device));
-    return res;
-}
-
-bool RTX30MetalDriver::start(IOService *provider) {
-    if (!IOService::start(provider)) {
+    if (!fPCI || !attach_hardware()) {
+        release_hardware();
+        super::stop(provider);
         return false;
     }
-
-    /* Stage 1: attach PCI provider */
-    fPCIDevice = OSDynamicCast(IOPCIDevice, provider);
-    if (!fPCIDevice) {
-        IOLog("RTX30MetalDriver: provider is not an IOPCIDevice\n");
-        return false;
-    }
-
-    fPCIDevice->retain();
-    if (!fPCIDevice->open(this)) {
-        IOLog("RTX30MetalDriver: failed to open PCI device\n");
-        fPCIDevice->release();
-        fPCIDevice = nullptr;
-        return false;
-    }
-
-    /* Stage 2: read-only PCI config identification */
-    logDeviceInfo();
-
-    /* Stage 3: map BAR0 read-only (for future allowlisted register reads) */
-    if (!mapBAR0ReadOnly()) {
-        IOLog("RTX30MetalDriver: BAR0 map failed (continuing without MMIO reads)\n");
-        /* Non-fatal for this scaffold; we can still report PCI config/BAR metadata. */
-    }
-
-    /* Stage 4: allowlisted MMIO reads (only when BAR0 is mapped) */
-    logEarlyRegistersReadOnly();
-
-    /* Publish service for IOServiceOpen() from user space. */
     registerService();
-
-    IOLog("RTX30MetalDriver: start complete (read-only probe + IOUserClient ready)\n");
     return true;
 }
 
-void RTX30MetalDriver::stop(IOService *provider) {
-    IOLog("RTX30MetalDriver: stop\n");
-
-    if (fBAR0Map) {
-        fBAR0Map->release();
-        fBAR0Map = nullptr;
-    }
-
-    if (fPCIDevice) {
-        fPCIDevice->close(this);
-        fPCIDevice->release();
-        fPCIDevice = nullptr;
-    }
-
-    IOService::stop(provider);
+void RTX30MetalDriver::stop(IOService *provider)
+{
+    release_hardware();
+    super::stop(provider);
 }
 
-IOReturn RTX30MetalDriver::newUserClient(task_t owningTask,
-                                         void *securityID,
-                                         UInt32 type,
-                                         OSDictionary *properties,
-                                         IOUserClient **handler) {
-    (void)securityID;
-    (void)properties;
+void RTX30MetalDriver::clientOpened(void) { OSIncrementAtomic(&fNumClients); }
+void RTX30MetalDriver::clientClosed(void) { OSDecrementAtomic(&fNumClients); }
 
-    if (!handler) {
-        return kIOReturnBadArgument;
-    }
-    *handler = nullptr;
-
-    /* Only a single client type (0) is supported. */
-    if (type != 0) {
-        IOLog("RTX30MetalDriver: rejecting unknown user client type %u\n", (unsigned)type);
-        return kIOReturnBadArgument;
-    }
-
-    RTX30MetalUserClient *client = OSTypeAlloc(RTX30MetalUserClient);
-    if (!client) {
-        return kIOReturnNoMemory;
-    }
-
-    if (!client->initWithTask(owningTask, securityID, type, properties)) {
-        client->release();
-        return kIOReturnBadArgument;
-    }
-
-    if (!client->attach(this)) {
-        client->release();
-        return kIOReturnUnsupported;
-    }
-
-    if (!client->start(this)) {
-        client->detach(this);
-        client->release();
-        return kIOReturnUnsupported;
-    }
-
-    *handler = client;
-    IOLog("RTX30MetalDriver: newUserClient created\n");
-    return kIOReturnSuccess;
-}
-
-void RTX30MetalDriver::registerUserClient(RTX30MetalUserClient * /*client*/) {
-    OSIncrementAtomic(&fNumClients);
-    IOLog("RTX30MetalDriver: user client registered (count=%d)\n", (int)fNumClients);
-}
-
-void RTX30MetalDriver::unregisterUserClient(RTX30MetalUserClient * /*client*/) {
-    if (fNumClients > 0) {
-        OSDecrementAtomic(&fNumClients);
-    }
-    IOLog("RTX30MetalDriver: user client unregistered (count=%d)\n", (int)fNumClients);
-}
-
-void RTX30MetalDriver::logDeviceInfo(void) {
-    if (!fPCIDevice) {
-        return;
-    }
-
-    UInt16 vendor = fPCIDevice->configRead16(kIOPCIConfigVendorID);
-    UInt16 device = fPCIDevice->configRead16(kIOPCIConfigDeviceID);
-    UInt8 revision = fPCIDevice->configRead8(kIOPCIConfigRevisionID);
-
-    IOLog("RTX30MetalDriver: vendor=0x%04x device=0x%04x revision=0x%02x name=%s\n",
-          vendor, device, revision, rtx30_device_name(device));
-
-    /* Log BARs (read-only metadata). */
-    for (UInt8 bar = 0; bar < 6; bar++) {
-        IODeviceMemory *mem = fPCIDevice->getDeviceMemoryWithIndex(bar);
-        if (!mem) {
-            continue;
-        }
-
-        IOPhysicalAddress addr = mem->getPhysicalAddress();
-        IOPhysicalLength len = mem->getLength();
-        IOLog("RTX30MetalDriver: BAR%u addr=0x%llx size=0x%llx\n",
-              bar,
-              static_cast<unsigned long long>(addr),
-              static_cast<unsigned long long>(len));
-    }
-}
-
-bool RTX30MetalDriver::mapBAR0ReadOnly(void) {
-    if (!fPCIDevice) {
-        return false;
-    }
-
-    /* BAR0 is index 0 on NVIDIA GPUs (main MMIO). */
-    fBAR0Map = fPCIDevice->mapDeviceMemoryWithIndex(0, kIOMapReadOnly);
-    if (!fBAR0Map) {
-        IOLog("RTX30MetalDriver: failed to map BAR0 read-only\n");
-        return false;
-    }
-
-    IOLog("RTX30MetalDriver: BAR0 mapped read-only (len=0x%llx)\n",
-          static_cast<unsigned long long>(fBAR0Map->getLength()));
-    return true;
-}
-
-UInt32 RTX30MetalDriver::readReg32AllowlistedInternal(UInt32 offset, bool *ok) {
-    if (ok) {
-        *ok = false;
-    }
-
-    if (!fBAR0Map) {
-        return 0;
-    }
-    if (!rtx30_reg_read_allowed(offset)) {
-        IOLog("RTX30MetalDriver: blocked read of non-allowlisted reg 0x%08x\n", offset);
-        return 0;
-    }
-
-    IOByteCount len = fBAR0Map->getLength();
-    if ((static_cast<IOByteCount>(offset) + sizeof(UInt32)) > len) {
-        IOLog("RTX30MetalDriver: reg 0x%08x out of BAR0 bounds\n", offset);
-        return 0;
-    }
-
-    volatile const UInt32 *base = reinterpret_cast<volatile const UInt32 *>(fBAR0Map->getVirtualAddress());
-    UInt32 value = base[offset / sizeof(UInt32)];
-    if (ok) {
-        *ok = true;
-    }
-    return value;
-}
-
-IOReturn RTX30MetalDriver::readReg32Allowlisted(uint32_t offset, uint32_t *valueOut) {
-    if (!valueOut) {
-        return kIOReturnBadArgument;
-    }
-    *valueOut = 0;
-
-    if (!fPCIDevice) {
-        return kIOReturnNotAttached;
-    }
-    if (!fBAR0Map) {
-        return kIOReturnNotReady;
-    }
-    if ((offset % 4) != 0) {
-        return kIOReturnBadArgument;
-    }
-    if (!rtx30_reg_read_allowed(offset)) {
-        return kIOReturnNotPermitted;
-    }
-
-    IOByteCount len = fBAR0Map->getLength();
-    if ((static_cast<IOByteCount>(offset) + sizeof(UInt32)) > len) {
-        return kIOReturnBadArgument;
-    }
-
-    volatile const UInt32 *base = reinterpret_cast<volatile const UInt32 *>(fBAR0Map->getVirtualAddress());
-    *valueOut = base[offset / sizeof(UInt32)];
-    return kIOReturnSuccess;
-}
-
-IOReturn RTX30MetalDriver::readPciConfig32(uint32_t offset, uint32_t *valueOut) {
-    if (!valueOut) {
-        return kIOReturnBadArgument;
-    }
-    *valueOut = 0;
-
-    if (!fPCIDevice) {
-        return kIOReturnNotAttached;
-    }
-    /* Read-only PCI config space access; align to 32-bit and keep within 256-byte window. */
-    if ((offset % 4) != 0 || offset > 0xFC) {
-        return kIOReturnBadArgument;
-    }
-
-    *valueOut = fPCIDevice->configRead32(static_cast<IOByteCount>(offset));
-    return kIOReturnSuccess;
-}
-
-void RTX30MetalDriver::logEarlyRegistersReadOnly(void) {
-    if (!fBAR0Map) {
-        IOLog("RTX30MetalDriver: skipping MMIO reads (BAR0 not mapped)\n");
-        return;
-    }
-
-    const UInt32 count = static_cast<UInt32>(sizeof(RTX30_EARLY_READ_ALLOWLIST) / sizeof(RTX30_EARLY_READ_ALLOWLIST[0]));
-    for (UInt32 i = 0; i < count; i++) {
-        UInt32 offset = RTX30_EARLY_READ_ALLOWLIST[i];
-        bool ok = false;
-        UInt32 value = readReg32AllowlistedInternal(offset, &ok);
-        if (ok) {
-            IOLog("RTX30MetalDriver: reg %-20s @0x%08x = 0x%08x\n",
-                  rtx30_reg_name(offset), offset, value);
-        } else {
-            IOLog("RTX30MetalDriver: reg %-20s @0x%08x = <read failed>\n",
-                  rtx30_reg_name(offset), offset);
-        }
-    }
-}
-
-IOReturn RTX30MetalDriver::fillDeviceInfo(RTX30DeviceInfo *out) {
-    if (!out) {
-        return kIOReturnBadArgument;
-    }
+void RTX30MetalDriver::fillStatus(RTX30DriverStatus *out)
+{
     bzero(out, sizeof(*out));
-
-    if (!fPCIDevice) {
-        return kIOReturnNotAttached;
-    }
-
-    out->vendor_id = fPCIDevice->configRead16(kIOPCIConfigVendorID);
-    out->device_id = fPCIDevice->configRead16(kIOPCIConfigDeviceID);
-    out->subsystem_vendor_id = fPCIDevice->configRead16(kIOPCIConfigSubSystemVendorID);
-    out->subsystem_device_id = fPCIDevice->configRead16(kIOPCIConfigSubSystemID);
-    out->revision_id = fPCIDevice->configRead8(kIOPCIConfigRevisionID);
-
-    /* Best-effort: bus/device/function are not exposed portably here. */
-    out->bus = 0;
-    out->device = 0;
-    out->function = 0;
-
-    const char *name = rtx30_device_name(out->device_id);
-    if (name) {
-        strncpy(out->name, name, sizeof(out->name) - 1);
-        out->name[sizeof(out->name) - 1] = '\0';
-    }
-
-    uint32_t barCount = 0;
-    uint64_t largest = 0;
-    for (UInt8 bar = 0; bar < RTX30_MAX_BARS; bar++) {
-        IODeviceMemory *mem = fPCIDevice->getDeviceMemoryWithIndex(bar);
-        if (!mem) {
-            continue;
-        }
-        barCount++;
-        uint64_t len = static_cast<uint64_t>(mem->getLength());
-        if (len > largest) {
-            largest = len;
-        }
-    }
-    out->bar_count = barCount;
-    out->vram_bar_size = largest;
-
-    return kIOReturnSuccess;
+    out->abi_version = RTX30_ABI_VERSION;
+    out->num_clients = static_cast<uint32_t>(fNumClients);
+    strlcpy(out->version, RTX30_DRIVER_VERSION, sizeof(out->version));
+    IOLockLock(fLock);
+    out->bar0_length = fBAR0 ? fBAR0->getLength() : 0;
+    IOLockUnlock(fLock);
 }
 
-IOReturn RTX30MetalDriver::fillBarInfo(uint8_t index, RTX30BarInfo *out) {
-    if (!out) {
-        return kIOReturnBadArgument;
-    }
+/* Every hardware accessor runs under fLock and checks that we are still attached. */
+#define WITH_HARDWARE(expr)                          \
+    IOReturn ret = kIOReturnNotAttached;             \
+    IOLockLock(fLock);                               \
+    if (fPCI && fBAR0) { expr; }                     \
+    IOLockUnlock(fLock);                             \
+    return ret
+
+IOReturn RTX30MetalDriver::fillDeviceInfo(RTX30DeviceInfo *out)
+{
     bzero(out, sizeof(*out));
+    WITH_HARDWARE({
+        out->vendor_id = fPCI->configRead16(kIOPCIConfigVendorID);
+        out->device_id = fPCI->configRead16(kIOPCIConfigDeviceID);
+        out->subsystem_vendor_id = fPCI->configRead16(kIOPCIConfigSubSystemVendorID);
+        out->subsystem_device_id = fPCI->configRead16(kIOPCIConfigSubSystemID);
+        out->revision_id = fPCI->configRead8(kIOPCIConfigRevisionID);
+        out->bus = fPCI->getBusNumber();
+        out->device = fPCI->getDeviceNumber();
+        out->function = fPCI->getFunctionNumber();
+        const char *name = rtx30_device_name(out->device_id);
+        strlcpy(out->name, name ? name : "unknown", sizeof(out->name));
+        ret = kIOReturnSuccess;
+    });
+}
+
+IOReturn RTX30MetalDriver::fillBarInfo(uint32_t index, RTX30BarInfo *out)
+{
+    bzero(out, sizeof(*out));
+    if (index >= RTX30_MAX_BARS)
+        return kIOReturnBadArgument;
     out->index = index;
-
-    if (!fPCIDevice) {
-        return kIOReturnNotAttached;
-    }
-    if (index >= RTX30_MAX_BARS) {
-        return kIOReturnBadArgument;
-    }
-
-    IODeviceMemory *mem = fPCIDevice->getDeviceMemoryWithIndex(index);
-    if (!mem) {
-        /* BAR not present: return success with zeroed size/base. */
-        return kIOReturnSuccess;
-    }
-
-    out->base = static_cast<uint64_t>(mem->getPhysicalAddress());
-    out->size = static_cast<uint64_t>(mem->getLength());
-    out->is_io = 0;
-    out->is_64bit = (out->size > 0xFFFFFFFFULL) ? 1 : 0;
-    return kIOReturnSuccess;
+    WITH_HARDWARE({
+        /* Look up by config register: memory-index order is not BAR order. */
+        IODeviceMemory *mem = fPCI->getDeviceMemoryWithRegister(
+            static_cast<UInt8>(kIOPCIConfigBaseAddress0 + index * 4));
+        if (mem) {
+            out->present = 1;
+            out->base = mem->getPhysicalAddress();
+            out->size = mem->getLength();
+        }
+        ret = kIOReturnSuccess;
+    });
 }
 
-void RTX30MetalDriver::fillStatus(RTX30DriverStatus *out) {
-    if (!out) {
-        return;
-    }
+IOReturn RTX30MetalDriver::fillChipInfo(RTX30ChipInfo *out)
+{
     bzero(out, sizeof(*out));
-    out->attached = (fPCIDevice != nullptr) ? 1 : 0;
-    out->bar0_mapped = (fBAR0Map != nullptr) ? 1 : 0;
-    out->pci_open = (fPCIDevice != nullptr) ? 1 : 0; /* best-effort; we close on stop */
-    out->num_clients = (uint32_t)(fNumClients > 0 ? fNumClients : 0);
-    out->bar0_length = fBAR0Map ? static_cast<uint64_t>(fBAR0Map->getLength()) : 0;
-    strncpy(out->version, RTX30_DRIVER_VERSION, sizeof(out->version) - 1);
-    out->version[sizeof(out->version) - 1] = '\0';
+    WITH_HARDWARE({
+        out->boot0 = fChip.boot0;
+        out->chipset = fChip.chipset;
+        out->revision = fChip.revision;
+        out->vbios_size = fVbios.size;
+        out->vbios_images = fVbios.image_count;
+        uint64_t value = 0;
+        if (rtx30_read_vram_bytes(&fIO, &value) == RTX30_OK)
+            out->vram_bytes = value;
+        if (rtx30_read_ptimer(&fIO, &value) == RTX30_OK)
+            out->ptimer_ns = value;
+        strlcpy(out->chip_name, rtx30_chipset_name(fChip.chipset), sizeof(out->chip_name));
+        ret = kIOReturnSuccess;
+    });
+}
+
+IOReturn RTX30MetalDriver::readReg(RTX30RegValue *reg)
+{
+    WITH_HARDWARE(ret = toIOReturn(rtx30_read_reg(&fIO, reg->offset, &reg->value)));
+}
+
+IOReturn RTX30MetalDriver::readConfig(RTX30RegValue *reg)
+{
+    if ((reg->offset & 3u) || reg->offset > 0xFCu)
+        return kIOReturnBadArgument;
+    WITH_HARDWARE({
+        reg->value = fPCI->configRead32(static_cast<UInt8>(reg->offset));
+        ret = kIOReturnSuccess;
+    });
+}
+
+IOReturn RTX30MetalDriver::readVbios(uint64_t offset, RTX30VbiosChunk *out)
+{
+    bzero(out, sizeof(*out));
+    WITH_HARDWARE({
+        if (!fVbios.size) {
+            ret = kIOReturnNotFound;
+        } else if (offset >= fVbios.size || (offset & 3u)) {
+            ret = kIOReturnBadArgument;
+        } else {
+            out->offset = static_cast<uint32_t>(offset);
+            out->total = fVbios.size;
+            out->length = fVbios.size - out->offset;
+            if (out->length > RTX30_VBIOS_CHUNK)
+                out->length = RTX30_VBIOS_CHUNK;
+            ret = toIOReturn(rtx30_vbios_read(&fIO, &fVbios, out->offset,
+                                              out->data, out->length));
+        }
+    });
 }

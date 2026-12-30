@@ -1,161 +1,68 @@
 #ifndef RTX30_USER_CLIENT_SHARED_H
 #define RTX30_USER_CLIENT_SHARED_H
 
-/*
- * Shared ABI between RTX30MetalDriver (kernel) and user-space clients.
- *
- * SAFETY: this interface exposes READ-ONLY operations only. No MMIO writes,
- * no firmware loading, no command submission, no DMA.
- */
-
+/* Kernel <-> user ABI. Every operation is read-only. */
 #include <stdint.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+#define RTX30_DRIVER_NAME     "RTX30MetalDriver"
+#define RTX30_DRIVER_VERSION  "0.4.0"
+#define RTX30_ABI_VERSION     4u
+#define RTX30_MAX_BARS        6
+#define RTX30_VBIOS_CHUNK     1024u
 
-#define RTX30_DRIVER_NAME          "RTX30MetalDriver"
-#define RTX30_USER_CLIENT_CLASS    "RTX30MetalUserClient"
-#define RTX30_DRIVER_VERSION       "0.3.0"
-#define RTX30_DRIVER_VERSION_MAJOR 0
-#define RTX30_DRIVER_VERSION_MINOR 3
-#define RTX30_DRIVER_VERSION_PATCH 0
-
-/* Maximum number of BARs reported (PCI standard). */
-#define RTX30_MAX_BARS 6
-
-/* Status / error codes returned by external methods. */
-enum RTX30StatusCode {
-    kRTX30StatusOk                  = 0,
-    kRTX30StatusError              = -1,
-    kRTX30StatusNotReady           = -2,
-    kRTX30StatusBadArgument        = -3,
-    kRTX30StatusRegisterNotAllowed = -4,
-    kRTX30StatusOutOfRange         = -5,
-    kRTX30StatusNoDevice           = -6,
-    kRTX30StatusMmioUnavailable    = -7,
-    kRTX30StatusUnsupported        = -8,
-};
-
-/* External method selectors (IOUserClient::externalMethod dispatch). */
 enum RTX30UserClientMethod {
-    kRTX30UCMethodGetDriverVersion = 0,
-    kRTX30UCMethodGetDeviceInfo    = 1,
-    kRTX30UCMethodGetBarInfo       = 2,
-    kRTX30UCMethodReadReg32        = 3,
-    kRTX30UCMethodGetStatus        = 4,
-    kRTX30UCMethodReadPciConfig32  = 5,
-    kRTX30UCMethodGetInterruptStatus = 6,
-    kRTX30UCMethodAllocDmaBuffer   = 7,
-    kRTX30UCMethodFreeDmaBuffer    = 8,
-    /* Write-gated method (only available when driver is compiled with RTX30_ENABLE_MMIO_WRITE). */
-    kRTX30UCMethodWriteReg32       = 9,
+    kRTX30UCGetStatus = 0,   /* out: RTX30DriverStatus */
+    kRTX30UCGetDeviceInfo,   /* out: RTX30DeviceInfo */
+    kRTX30UCGetBarInfo,      /* scalar in: index; out: RTX30BarInfo */
+    kRTX30UCReadReg32,       /* in/out: RTX30RegValue */
+    kRTX30UCReadPciConfig32, /* in/out: RTX30RegValue */
+    kRTX30UCGetChipInfo,     /* out: RTX30ChipInfo */
+    kRTX30UCReadVbios,       /* scalar in: offset; out: RTX30VbiosChunk */
     kRTX30UCMethodCount
 };
 
-/* Device info returned to user space (read-only PCI identity). */
-typedef struct RTX30DeviceInfo {
-    uint16_t vendor_id;
-    uint16_t device_id;
-    uint16_t subsystem_vendor_id;
-    uint16_t subsystem_device_id;
-    uint8_t  revision_id;
-    uint8_t  bus;
-    uint8_t  device;
-    uint8_t  function;
-    uint32_t bar_count;
-    uint64_t vram_bar_size; /* best-effort: size of largest BAR, bytes */
+typedef struct {
+    uint32_t abi_version;
+    uint32_t num_clients;
+    uint64_t bar0_length;
+    char     version[16];
+} RTX30DriverStatus;
+
+typedef struct {
+    uint16_t vendor_id, device_id;
+    uint16_t subsystem_vendor_id, subsystem_device_id;
+    uint8_t  revision_id, bus, device, function;
     char     name[64];
 } RTX30DeviceInfo;
 
-/* Single BAR descriptor. */
-typedef struct RTX30BarInfo {
-    uint8_t  index;
-    uint8_t  is_io;
-    uint8_t  is_64bit;
-    uint8_t  reserved;
+typedef struct {
+    uint32_t index;
+    uint32_t present;
     uint64_t base;
     uint64_t size;
 } RTX30BarInfo;
 
-/* Driver status snapshot. */
-typedef struct RTX30DriverStatus {
-    uint32_t attached;       /* 1 if PCI device is attached */
-    uint32_t bar0_mapped;    /* 1 if BAR0 is mapped read-only */
-    uint32_t pci_open;       /* 1 if provider is opened */
-    uint32_t num_clients;    /* active user clients */
-    uint64_t bar0_length;    /* mapped BAR0 length, bytes */
-    uint32_t interrupts_enabled; /* 1 if interrupt handler registered */
-    uint32_t mmio_write_enabled; /* 1 if driver was compiled with write support */
-    uint32_t dma_buffer_count;   /* active DMA buffers */
-    uint32_t reserved0;
-    char     version[16];
-} RTX30DriverStatus;
-
-/*
- * ReadReg32 request/response.
- * Input:  offset (byte offset into BAR0, must be 4-byte aligned and allowlisted)
- * Output: value
- */
-typedef struct RTX30ReadReg32In {
-    uint32_t offset;
-} RTX30ReadReg32In;
-
-typedef struct RTX30ReadReg32Out {
+typedef struct {
     uint32_t offset;
     uint32_t value;
-} RTX30ReadReg32Out;
+} RTX30RegValue;
 
-/*
- * ReadPciConfig32 request/response.
- * Input:  offset (byte offset into PCI config space, must be 4-byte aligned, < 256)
- * Output: value
- */
-typedef struct RTX30ReadPciConfig32In {
-    uint32_t offset;
-} RTX30ReadPciConfig32In;
-
-typedef struct RTX30ReadPciConfig32Out {
-    uint32_t offset;
-    uint32_t value;
-} RTX30ReadPciConfig32Out;
-
-typedef struct RTX30WriteReg32In {
-    uint32_t offset;
-    uint32_t value;
-} RTX30WriteReg32In;
-
-typedef struct RTX30WriteReg32Out {
-    uint32_t offset;
-    uint32_t value; /* value written (echo) */
-} RTX30WriteReg32Out;
-
-typedef struct RTX30InterruptStatus {
-    uint32_t enabled;
-    uint32_t interrupt_count;
-    uint32_t last_vector;
+typedef struct {
+    uint32_t boot0, chipset, revision;
+    uint32_t vbios_size;      /* 0 if PROM was not readable */
+    uint32_t vbios_images;
     uint32_t reserved;
-} RTX30InterruptStatus;
+    uint64_t vram_bytes;      /* 0 if unavailable */
+    uint64_t ptimer_ns;       /* 0 if unavailable */
+    char     chip_name[8];
+} RTX30ChipInfo;
 
-typedef struct RTX30AllocDmaBufferIn {
-    uint32_t size;
-    uint32_t options; /* reserved, must be 0 */
-} RTX30AllocDmaBufferIn;
-
-typedef struct RTX30DmaBufferInfo {
-    uint64_t dma_address; /* IOVA/physical as seen by driver (best-effort) */
-    uint64_t size;
-    uint32_t buffer_id;
+typedef struct {
+    uint32_t offset;
+    uint32_t length;          /* valid bytes in data */
+    uint32_t total;
     uint32_t reserved;
-} RTX30DmaBufferInfo;
+    uint8_t  data[RTX30_VBIOS_CHUNK];
+} RTX30VbiosChunk;
 
-typedef struct RTX30FreeDmaBufferIn {
-    uint32_t buffer_id;
-    uint32_t reserved;
-} RTX30FreeDmaBufferIn;
-
-#ifdef __cplusplus
-}
 #endif
-
-#endif /* RTX30_USER_CLIENT_SHARED_H */

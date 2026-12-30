@@ -9,7 +9,10 @@
  *   ./build/rtx30_ctl status
  *   ./build/rtx30_ctl info
  *   ./build/rtx30_ctl bars
+ *   ./build/rtx30_ctl chip
+ *   ./build/rtx30_ctl vbios <file>
  *   ./build/rtx30_ctl read <hex_offset>
+ *   (run with sudo: the driver accepts administrators only)
  *
  * SAFETY: read-only. The driver only accepts allowlisted MMIO register offsets.
  */
@@ -27,9 +30,11 @@
 
 static void usage(const char *argv0) {
     fprintf(stderr,
-            "Usage: %s <status|info|bars|read|cfg32> [hex_offset]\n"
+            "Usage: %s <status|info|bars|chip|vbios|read|cfg32> [arg]\n"
             "\n"
             "Commands:\n"
+            "  chip          Chipset, VRAM size, timer, VBIOS\n"
+            "  vbios <file>  Dump VBIOS to a file\n"
             "  status        Show driver status\n"
             "  info          Show PCI device identity\n"
             "  bars          Show BAR descriptors (0-%d)\n"
@@ -58,85 +63,75 @@ static io_connect_t open_driver(void) {
     return conn;
 }
 
-static int cmd_status(io_connect_t conn) {
-    RTX30DriverStatus st;
-    memset(&st, 0, sizeof(st));
-    size_t outSize = sizeof(st);
-
-    kern_return_t kr = IOConnectCallStructMethod(conn, kRTX30UCMethodGetStatus,
-                                                 NULL, 0, &st, &outSize);
+static int call_out(io_connect_t conn, uint32_t sel, const uint64_t *scalar,
+                    void *out, size_t size) {
+    size_t outSize = size;
+    kern_return_t kr = IOConnectCallMethod(conn, sel, scalar, scalar ? 1 : 0,
+                                           NULL, 0, NULL, NULL, out, &outSize);
     if (kr != KERN_SUCCESS) {
-        fprintf(stderr, "error: GetStatus failed: 0x%x (%s)\n", kr, mach_error_string(kr));
+        fprintf(stderr, "error: method %u failed: 0x%x (%s)\n", sel, kr, mach_error_string(kr));
         return 1;
     }
+    return 0;
+}
 
-    printf("RTX30 driver status\n");
-    printf("  version:     %s\n", st.version);
-    printf("  attached:    %u\n", st.attached);
-    printf("  pci_open:    %u\n", st.pci_open);
-    printf("  bar0_mapped: %u\n", st.bar0_mapped);
-    printf("  bar0_length: 0x%llx (%llu bytes)\n",
-           (unsigned long long)st.bar0_length, (unsigned long long)st.bar0_length);
-    printf("  clients:     %u\n", st.num_clients);
+static int cmd_status(io_connect_t conn) {
+    RTX30DriverStatus st;
+    if (call_out(conn, kRTX30UCGetStatus, NULL, &st, sizeof(st))) return 1;
+    printf("version %s, abi %u, BAR0 0x%llx, clients %u\n", st.version, st.abi_version,
+           (unsigned long long)st.bar0_length, st.num_clients);
     return 0;
 }
 
 static int cmd_info(io_connect_t conn) {
-    RTX30DeviceInfo info;
-    memset(&info, 0, sizeof(info));
-    size_t outSize = sizeof(info);
-
-    kern_return_t kr = IOConnectCallStructMethod(conn, kRTX30UCMethodGetDeviceInfo,
-                                                 NULL, 0, &info, &outSize);
-    if (kr != KERN_SUCCESS) {
-        fprintf(stderr, "error: GetDeviceInfo failed: 0x%x (%s)\n", kr, mach_error_string(kr));
-        return 1;
-    }
-
-    printf("RTX30 device info\n");
-    printf("  name:              %s\n", info.name[0] ? info.name : "(unknown)");
-    printf("  vendor:device:     %04x:%04x\n", info.vendor_id, info.device_id);
-    printf("  subsystem:         %04x:%04x\n", info.subsystem_vendor_id, info.subsystem_device_id);
-    printf("  revision:          0x%02x\n", info.revision_id);
-    printf("  bus:dev.fn:        %02x:%02x.%x\n", info.bus, info.device, info.function);
-    printf("  bar_count:         %u\n", info.bar_count);
-    printf("  largest_bar_size:  0x%llx (%llu MB)\n",
-           (unsigned long long)info.vram_bar_size,
-           (unsigned long long)(info.vram_bar_size / (1024ULL * 1024ULL)));
+    RTX30DeviceInfo i;
+    if (call_out(conn, kRTX30UCGetDeviceInfo, NULL, &i, sizeof(i))) return 1;
+    printf("%s\n%04x:%04x subsystem %04x:%04x rev %02x at %02x:%02x.%x\n", i.name,
+           i.vendor_id, i.device_id, i.subsystem_vendor_id, i.subsystem_device_id,
+           i.revision_id, i.bus, i.device, i.function);
     return 0;
 }
 
 static int cmd_bars(io_connect_t conn) {
-    printf("RTX30 BARs\n");
-    for (uint32_t i = 0; i < RTX30_MAX_BARS; i++) {
+    for (uint64_t n = 0; n < RTX30_MAX_BARS; n++) {
         RTX30BarInfo bar;
-        memset(&bar, 0, sizeof(bar));
-        size_t outSize = sizeof(bar);
-        uint64_t input = i;
-
-        kern_return_t kr = IOConnectCallMethod(conn, kRTX30UCMethodGetBarInfo,
-                                               &input, 1,
-                                               NULL, 0,
-                                               NULL, NULL,
-                                               &bar, &outSize);
-        if (kr != KERN_SUCCESS) {
-            fprintf(stderr, "  BAR%u: error 0x%x (%s)\n", i, kr, mach_error_string(kr));
-            continue;
-        }
-
-        if (bar.size == 0) {
-            printf("  BAR%u: (not present)\n", i);
-        } else {
-            printf("  BAR%u: base=0x%llx size=0x%llx (%llu MB) io=%u 64bit=%u\n",
-                   i,
-                   (unsigned long long)bar.base,
-                   (unsigned long long)bar.size,
-                   (unsigned long long)(bar.size / (1024ULL * 1024ULL)),
-                   bar.is_io,
-                   bar.is_64bit);
-        }
+        if (call_out(conn, kRTX30UCGetBarInfo, &n, &bar, sizeof(bar))) return 1;
+        if (bar.present)
+            printf("BAR%u: base=0x%llx size=0x%llx\n", bar.index,
+                   (unsigned long long)bar.base, (unsigned long long)bar.size);
     }
     return 0;
+}
+
+static int cmd_chip(io_connect_t conn) {
+    RTX30ChipInfo c;
+    if (call_out(conn, kRTX30UCGetChipInfo, NULL, &c, sizeof(c))) return 1;
+    printf("%s (0x%03x) rev %02x, BOOT_0 %08x\n", c.chip_name, c.chipset, c.revision, c.boot0);
+    printf("VRAM   %llu MB\n", (unsigned long long)(c.vram_bytes >> 20));
+    printf("PTIMER %llu ns\n", (unsigned long long)c.ptimer_ns);
+    printf("VBIOS  %u bytes, %u images\n", c.vbios_size, c.vbios_images);
+    return 0;
+}
+
+static int cmd_vbios(io_connect_t conn, const char *path) {
+    if (!path) { fprintf(stderr, "error: vbios requires an output file\n"); return 2; }
+    RTX30VbiosChunk chunk;
+    uint64_t offset = 0;
+    FILE *f = NULL;
+    do {
+        if (call_out(conn, kRTX30UCReadVbios, &offset, &chunk, sizeof(chunk)) ||
+            !chunk.length || chunk.length > RTX30_VBIOS_CHUNK) goto fail;
+        if (!f && !(f = fopen(path, "wb"))) { perror(path); return 1; }
+        if (fwrite(chunk.data, 1, chunk.length, f) != chunk.length) goto fail;
+        offset += chunk.length;
+    } while (offset < chunk.total);
+    if (fclose(f)) { perror(path); return 1; }
+    printf("saved %llu bytes to %s\n", (unsigned long long)offset, path);
+    return 0;
+fail:
+    if (f) fclose(f);
+    fprintf(stderr, "error: VBIOS dump failed\n");
+    return 1;
 }
 
 static int cmd_read(io_connect_t conn, const char *offsetStr) {
@@ -152,19 +147,19 @@ static int cmd_read(io_connect_t conn, const char *offsetStr) {
         return 2;
     }
 
-    RTX30ReadReg32In in;
-    RTX30ReadReg32Out out;
+    RTX30RegValue in;
+    RTX30RegValue out;
     memset(&in, 0, sizeof(in));
     memset(&out, 0, sizeof(out));
     in.offset = (uint32_t)offset;
     size_t outSize = sizeof(out);
 
-    kern_return_t kr = IOConnectCallStructMethod(conn, kRTX30UCMethodReadReg32,
+    kern_return_t kr = IOConnectCallStructMethod(conn, kRTX30UCReadReg32,
                                                  &in, sizeof(in), &out, &outSize);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "error: ReadReg32(0x%08x) failed: 0x%x (%s)\n",
                 in.offset, kr, mach_error_string(kr));
-        fprintf(stderr, "note: only allowlisted registers can be read (BOOT_0, PMC_ENABLE, PMC_DEVICE_ENABLE, PTIMER_TIME_0/1)\n");
+        fprintf(stderr, "note: only allowlisted registers can be read\n");
         return 1;
     }
 
@@ -185,14 +180,14 @@ static int cmd_cfg32(io_connect_t conn, const char *offsetStr) {
         return 2;
     }
 
-    RTX30ReadPciConfig32In in;
-    RTX30ReadPciConfig32Out out;
+    RTX30RegValue in;
+    RTX30RegValue out;
     memset(&in, 0, sizeof(in));
     memset(&out, 0, sizeof(out));
     in.offset = (uint32_t)offset;
     size_t outSize = sizeof(out);
 
-    kern_return_t kr = IOConnectCallStructMethod(conn, kRTX30UCMethodReadPciConfig32,
+    kern_return_t kr = IOConnectCallStructMethod(conn, kRTX30UCReadPciConfig32,
                                                  &in, sizeof(in), &out, &outSize);
     if (kr != KERN_SUCCESS) {
         fprintf(stderr, "error: ReadPciConfig32(0x%08x) failed: 0x%x (%s)\n",
@@ -223,6 +218,10 @@ int main(int argc, char **argv) {
         rc = cmd_info(conn);
     } else if (strcmp(cmd, "bars") == 0) {
         rc = cmd_bars(conn);
+    } else if (strcmp(cmd, "chip") == 0) {
+        rc = cmd_chip(conn);
+    } else if (strcmp(cmd, "vbios") == 0) {
+        rc = cmd_vbios(conn, argc >= 3 ? argv[2] : NULL);
     } else if (strcmp(cmd, "read") == 0) {
         rc = cmd_read(conn, argc >= 3 ? argv[2] : NULL);
     } else if (strcmp(cmd, "cfg32") == 0) {

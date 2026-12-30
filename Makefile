@@ -12,17 +12,27 @@ KERNEL_HEADERS ?= $(KDK)/System/Library/Frameworks/Kernel.framework/Headers
 
 KEXT_CXXFLAGS := -std=c++17 -Wall -Wextra -Wno-deprecated-declarations \
 	-fno-rtti -fno-exceptions -fno-builtin -fno-common \
-	-mkernel -mkernel -fapple-kext \
+	-arch x86_64 -mkernel -fapple-kext \
 	-I$(KERNEL_HEADERS) -I$(KERNEL_HEADERS)/IOKit \
 	-I$(KERNEL_HEADERS)/libkern \
 	-Idriver \
 	-DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT
 
+KEXT_CFLAGS := -arch x86_64 -Wall -Wextra -fno-builtin -fno-common -mkernel \
+	-I$(KERNEL_HEADERS) -DKERNEL -DAPPLE
+# PCI match for your card, e.g. 0x250410de. Default matches nothing.
+DEVICE_ID ?= 0x00000000
+
 KEXT_LDFLAGS := -lkmodc++ -lkmod -lcc_kext
 
-.PHONY: all clean runtime runtime-test init demo probe probe-real ctl kext kext-info
+.PHONY: test all clean runtime runtime-test init demo probe probe-real ctl kext kext-info
 
 all: runtime
+
+test:
+	@mkdir -p build
+	$(CC) -std=c11 -Wall -Wextra -Werror tests/test_core.c driver/core/rtx30_core.c -o build/test_core
+	./build/test_core
 
 runtime:
 	$(CARGO) check --manifest-path runtime/Cargo.toml
@@ -61,11 +71,14 @@ kext:
 	@mkdir -p $(KEXT_MACOS)
 	$(CXX) $(KEXT_CXXFLAGS) -c driver/RTX30MetalDriver.cpp -o build/RTX30MetalDriver.o
 	$(CXX) $(KEXT_CXXFLAGS) -c driver/RTX30MetalUserClient.cpp -o build/RTX30MetalUserClient.o
+	$(CC) $(KEXT_CFLAGS) -c driver/core/rtx30_core.c -o build/rtx30_core.o
+	$(CC) $(KEXT_CFLAGS) -c driver/kmod_info.c -o build/kmod_info.o
 	$(CXX) $(KEXT_CXXFLAGS) -nostdlib -Xlinker -kext \
 		-o $(KEXT_MACOS)/$(KEXT_NAME) \
-		build/RTX30MetalDriver.o build/RTX30MetalUserClient.o \
+		build/RTX30MetalDriver.o build/RTX30MetalUserClient.o build/rtx30_core.o build/kmod_info.o \
 		$(KEXT_LDFLAGS)
 	cp driver/Info.plist $(KEXT_CONTENTS)/Info.plist
+	plutil -replace IOKitPersonalities.RTX30MetalDriver.IOPCIMatch -string "$(DEVICE_ID)" $(KEXT_CONTENTS)/Info.plist
 	@echo "Built $(KEXT_BUNDLE)"
 	@echo "NOTE: do not load on a non-disposable machine / active display GPU."
 
