@@ -40,7 +40,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     cb.dispatch_1d(&pipeline, vec![0, 1, 2], n)?;
 
     let mut buffers = vec![a, b, c];
-    queue.submit_and_wait(&cb, &mut buffers)?;
+    queue.submit_and_wait(&mut cb, &mut buffers)?;
 
     for i in 0..n {
         let got = u32::from_le_bytes(buffers[2].read(i as usize * 4, 4)?.try_into().unwrap());

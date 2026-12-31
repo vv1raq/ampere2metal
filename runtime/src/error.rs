@@ -1,6 +1,7 @@
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Errors returned by the RTX30 runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rtx30Error {
     NotImplemented,
     NoDevice,
@@ -9,6 +10,11 @@ pub enum Rtx30Error {
     RegisterNotAllowed,
     InitFailed(&'static str),
     Internal,
+    IoKit(String),
+    DeviceBusy,
+    Timeout,
+    MemoryError,
+    ShaderError(&'static str),
 }
 
 impl fmt::Display for Rtx30Error {
@@ -21,6 +27,11 @@ impl fmt::Display for Rtx30Error {
             Rtx30Error::RegisterNotAllowed => "REGISTER_NOT_ALLOWED",
             Rtx30Error::InitFailed(step) => return write!(f, "INIT_FAILED({step})"),
             Rtx30Error::Internal => "INTERNAL",
+            Rtx30Error::IoKit(msg) => return write!(f, "IOKIT({msg})"),
+            Rtx30Error::DeviceBusy => "DEVICE_BUSY",
+            Rtx30Error::Timeout => "TIMEOUT",
+            Rtx30Error::MemoryError => "MEMORY_ERROR",
+            Rtx30Error::ShaderError(msg) => return write!(f, "SHADER_ERROR({msg})"),
         };
         write!(f, "{s}")
     }
@@ -29,3 +40,16 @@ impl fmt::Display for Rtx30Error {
 impl std::error::Error for Rtx30Error {}
 
 pub type Result<T> = std::result::Result<T, Rtx30Error>;
+
+/// A GPU-side fence that can be waited on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fence {
+    pub id: u64,
+    pub signaled: bool,
+}
+
+impl Fence {
+    pub fn new(id: u64) -> Self {
+        Self { id, signaled: false }
+    }
+}

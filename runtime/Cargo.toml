@@ -1,13 +1,45 @@
 [package]
 name = "rtx30-runtime"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
-description = "Experimental Metal-facing runtime stub for RTX 30xx on macOS (no Vulkan translation layer)"
+description = "Experimental Metal-facing runtime for RTX 30xx on macOS (no Vulkan translation layer)"
 license = "TBD"
 publish = false
 
 [lib]
 name = "rtx30_runtime"
 path = "src/lib.rs"
+crate-type = ["lib", "staticlib"]
+
+[[bin]]
+name = "rtx30-init"
+path = "src/bin/rtx30-init.rs"
+
+[[bin]]
+name = "rtx30-probe"
+path = "src/bin/rtx30-probe.rs"
+
+[[bin]]
+name = "rtx30-sim-demo"
+path = "src/bin/rtx30-sim-demo.rs"
+
+[[bin]]
+name = "metallib2gfx11"
+path = "src/bin/metallib2gfx11.rs"
+required-features = ["accel"]
+
+[[test]]
+name = "level_a_integration"
+path = "tests/level_a_integration.rs"
+
+[features]
+default = []
+accel = ["dep:serde", "dep:serde_json", "dep:ash"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+ash = { version = "0.38", optional = true, features = ["loaded"] }
+
+[dev-dependencies]
+libloading = "0.8"

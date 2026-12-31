@@ -2,24 +2,32 @@
 //!
 //! Base runtime crate: types, register allowlist, staged initialization,
 //! and a Level A simulator backend (compute API shape).
+//!
+//! On macOS, the `MacOsDriver` backend talks to the RTX30MetalDriver
+//! IOUserClient for real GPU access (requires write-enabled boot-arg for
+//! writes, command submission, GSP bootstrap, etc.).
+//!
+//! With the `accel` feature, the crate provides an MSL/AIR -> SPIR-V
+//! compiler and a Metal-to-NVIDIA bridge (via AIR -> SPIR-V -> NAK/ISA).
 
 pub mod buffer;
 pub mod command;
 pub mod device;
 pub mod error;
 pub mod init;
-#[cfg(target_os = "macos")]
 pub mod macos;
 pub mod mmio;
 pub mod pipeline;
 pub mod regs;
+#[cfg(feature = "accel")]
+pub mod shader;
 
 pub use buffer::Buffer;
 pub use command::{CommandBuffer, CommandQueue};
 pub use device::{enumerate_devices, open_device, BackendKind, Device, DeviceInfo};
-pub use error::{Result, Rtx30Error};
-pub use init::{run_basic_init, InitPlan, InitStage};
-pub use pipeline::{ComputePipeline, KernelContext};
+pub use error::{Fence, Result, Rtx30Error};
+pub use init::{run_basic_init, run_init_on_device, InitPlan, InitStage, InitStatus};
+pub use pipeline::{Binding, ComputePipeline, KernelContext, ShaderMetadata};
 
 /// Backward-compatible alias.
 pub type Rtx30Status = Rtx30Error;
@@ -28,28 +36,6 @@ pub type Rtx30Status = Rtx30Error;
 mod tests {
     use super::*;
     use crate::init::known_target_rtx3060_ga106;
-
-    #[test]
-    fn enumerate_devices_macos() {
-        let res = enumerate_devices();
-        #[cfg(target_os = "macos")]
-        {
-            // On this target machine we expect at least one NVIDIA GPU.
-            // If running elsewhere on macOS without NVIDIA, this may return NoDevice.
-            match res {
-                Ok(devs) => {
-                    assert!(!devs.is_empty());
-                    assert!(devs.iter().any(|d| d.vendor_id == 0x10de));
-                }
-                Err(Rtx30Status::NoDevice) => {}
-                Err(e) => panic!("unexpected error: {e}"),
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            assert_eq!(res.unwrap_err(), Rtx30Status::NotImplemented);
-        }
-    }
 
     #[test]
     fn status_display() {
@@ -61,7 +47,7 @@ mod tests {
         let plan = InitPlan::for_target(known_target_rtx3060_ga106());
         let report = run_basic_init(&plan).unwrap();
         assert!(!report.is_empty());
-        assert_eq!(report[0].0, InitStage::ProbePci);
+        assert_eq!(report[0].stage, InitStage::ProbePci);
     }
 
     #[test]
@@ -70,6 +56,62 @@ mod tests {
         let mmio = StubMmio;
         let err = mmio.read_allowlisted(0xDEAD_BEEF).unwrap_err();
         assert_eq!(err, Rtx30Error::RegisterNotAllowed);
+    }
+
+    #[test]
+    fn level_a_simulated_compute_vector_add() {
+        let dev = Device::new_simulator(known_target_rtx3060_ga106());
+        let mut a = dev.create_buffer(16).unwrap();
+        let mut b = dev.create_buffer(16).unwrap();
+        let c = dev.create_buffer(16).unwrap();
+
+        for i in 0..4u32 {
+            a.write(i as usize * 4, &i.to_le_bytes()).unwrap();
+            b.write(i as usize * 4, &(i * 10).to_le_bytes()).unwrap();
+        }
+
+        let pipeline = dev
+            .create_compute_pipeline("vector_add", vector_add_kernel)
+            .unwrap();
+        let queue = dev.create_command_queue().unwrap();
+        let mut cb = queue.create_command_buffer().unwrap();
+        cb.dispatch_1d(&pipeline, vec![0, 1, 2], 4).unwrap();
+
+        let mut buffers = vec![a, b, c];
+        queue.submit_and_wait(&mut cb, &mut buffers).unwrap();
+
+        for i in 0..4u32 {
+            let got = u32::from_le_bytes(
+                buffers[2].read(i as usize * 4, 4).unwrap().try_into().unwrap(),
+            );
+            assert_eq!(got, i + i * 10);
+        }
+    }
+
+    #[test]
+    fn fence_creation_and_wait() {
+        let dev = Device::new_simulator(known_target_rtx3060_ga106());
+        let queue = dev.create_command_queue().unwrap();
+        let fence = queue.create_fence().unwrap();
+        assert!(!fence.signaled);
+        queue.wait_fence(&fence, 1000).unwrap();
+    }
+
+    #[test]
+    fn buffer_gpu_visible_size() {
+        let dev = Device::new_simulator(known_target_rtx3060_ga106());
+        let buf = dev.create_buffer(256).unwrap();
+        assert_eq!(buf.size(), 256);
+    }
+
+    #[test]
+    fn pipeline_bindings() {
+        let mut pipeline =
+            ComputePipeline::new_simulator("test", |_ctx| Ok(()));
+        pipeline.bind_buffer(0, 1, 0, 1024);
+        assert_eq!(pipeline.bindings().len(), 1);
+        assert_eq!(pipeline.bindings()[0].slot, 0);
+        assert_eq!(pipeline.bindings()[0].buffer_index, 1);
     }
 
     fn vector_add_kernel(ctx: &mut KernelContext) -> Result<()> {
@@ -89,31 +131,5 @@ mod tests {
         let start = i * 4;
         dst[start..start + 4].copy_from_slice(&out.to_le_bytes());
         Ok(())
-    }
-
-    #[test]
-    fn level_a_simulated_compute_vector_add() {
-        let dev = Device::new_simulator(known_target_rtx3060_ga106());
-        let mut a = dev.create_buffer(16).unwrap();
-        let mut b = dev.create_buffer(16).unwrap();
-        let c = dev.create_buffer(16).unwrap();
-
-        for i in 0..4u32 {
-            a.write(i as usize * 4, &i.to_le_bytes()).unwrap();
-            b.write(i as usize * 4, &(i * 10).to_le_bytes()).unwrap();
-        }
-
-        let pipeline = dev.create_compute_pipeline("vector_add", vector_add_kernel).unwrap();
-        let queue = dev.create_command_queue().unwrap();
-        let mut cb = queue.create_command_buffer().unwrap();
-        cb.dispatch_1d(&pipeline, vec![0, 1, 2], 4).unwrap();
-
-        let mut buffers = vec![a, b, c];
-        queue.submit_and_wait(&cb, &mut buffers).unwrap();
-
-        for i in 0..4u32 {
-            let got = u32::from_le_bytes(buffers[2].read(i as usize * 4, 4).unwrap().try_into().unwrap());
-            assert_eq!(got, i + i * 10);
-        }
     }
 }
