@@ -13,9 +13,9 @@
     <key>CFBundlePackageType</key>
     <string>KEXT</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.5.0</string>
+    <string>0.7.0</string>
     <key>CFBundleVersion</key>
-    <string>0.5.0</string>
+    <string>0.7.0</string>
     <key>IOKitPersonalities</key>
     <dict>
         <key>RTX30MetalDriver</key>
@@ -30,10 +30,11 @@
             <string>IOPCIDevice</string>
             <key>IOUserClientClass</key>
             <string>RTX30MetalUserClient</string>
-            <!-- Matches nothing until built with DEVICE_ID=0xDDDD10de (see Makefile).
+            <!-- Matches NVIDIA GA10x RTX 3060 (10de:2504). To retarget,
+                 rebuild with `make kext DEVICE_ID=0x<DEVICE><VENDOR>`.
                  Never use your active display GPU. -->
             <key>IOPCIMatch</key>
-            <string>0x00000000</string>
+            <string>0x250410de</string>
         </dict>
     </dict>
     <key>OSBundleLibraries</key>

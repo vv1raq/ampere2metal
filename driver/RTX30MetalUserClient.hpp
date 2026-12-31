@@ -40,6 +40,28 @@ private:
     static IOReturn sVramWrite(OSObject *, void *, IOExternalMethodArguments *);
     static IOReturn sDmaAlloc(OSObject *, void *, IOExternalMethodArguments *);
     static IOReturn sDmaFree(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sVramBar1Read(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sVramBar1Write(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sDmaGetSegments(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sInterruptInfo(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sEnableInterrupt(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sDisableInterrupt(OSObject *, void *, IOExternalMethodArguments *);
+    /* --- Item 2: Kernel driver additions --- */
+    static IOReturn sGspBoot(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sGspRpc(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sChannelCreate(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sChannelSubmit(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sChannelWaitIdle(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sChannelDestroy(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sGpuReset(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sReadThermal(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sGrInit(OSObject *, void *, IOExternalMethodArguments *);
+    /* --- Item 3: MMU / Page table operations --- */
+    static IOReturn sMmuAllocPagetable(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sMmuMapPage(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sMmuUnmapPage(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sMmuMapRange(OSObject *, void *, IOExternalMethodArguments *);
+    static IOReturn sMmuUnmapRange(OSObject *, void *, IOExternalMethodArguments *);
 };
 
 #endif
