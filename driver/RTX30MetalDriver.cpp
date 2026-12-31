@@ -163,7 +163,10 @@ void RTX30MetalDriver::release_hardware(void)
     /* Disable interrupt delivery before tearing down mappings. */
     if (fInterruptSource) {
         fInterruptSource->disable();
-        fInterruptSource->remove();
+        /* Remove from work loop if still attached. */
+        IOWorkLoop *workLoop = getWorkLoop();
+        if (workLoop)
+            workLoop->removeEventSource(fInterruptSource);
         OSSafeReleaseNULL(fInterruptSource);
     }
     disableMsi();
@@ -254,20 +257,25 @@ IOReturn RTX30MetalDriver::dmaGetSegments(uint64_t handle, const void *owner,
 {
     if (!list)
         return kIOReturnBadArgument;
-    WITH_HARDWARE({
-        RTX30Dma *dma = findDma(handle, owner);
-        if (!dma) {
-            ret = kIOReturnBadArgument;
-        } else {
-            bzero(list, sizeof(*list));
-            list->count = dma->segCount > RTX30_MAX_DMA_SEGS ? RTX30_MAX_DMA_SEGS : dma->segCount;
-            for (uint32_t i = 0; i < list->count; i++) {
-                list->segments[i].bus_address = dma->segments[i].fIOVMAddr;
-                list->segments[i].length = dma->segments[i].fLength;
-            }
-            ret = kIOReturnSuccess;
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    struct RTX30Dma *dma = findDma(handle, owner);
+    IOReturn ret;
+    if (!dma) {
+        ret = kIOReturnBadArgument;
+    } else {
+        bzero(list, sizeof(*list));
+        list->count = dma->segCount > RTX30_MAX_DMA_SEGS ? RTX30_MAX_DMA_SEGS : dma->segCount;
+        for (uint32_t i = 0; i < list->count; i++) {
+            list->segments[i].bus_address = dma->segments[i].fIOVMAddr;
+            list->segments[i].length = dma->segments[i].fLength;
         }
-    });
+        ret = kIOReturnSuccess;
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
@@ -290,9 +298,8 @@ bool RTX30MetalDriver::start(IOService *provider)
     registerService();
 
     /* Register the MSI/MSI-X interrupt event source on our work loop. */
-    OSObject *owner = this;
     fInterruptSource = IOInterruptEventSource::interruptEventSource(
-        owner, &RTX30MetalDriver::interruptHandler, this, fInterruptIndex);
+        this, &RTX30MetalDriver::interruptHandler, this, fInterruptIndex);
     if (fInterruptSource) {
         IOWorkLoop *workLoop = getWorkLoop();
         if (workLoop) {
@@ -431,7 +438,7 @@ void RTX30MetalDriver::disableMsi(void)
 /* Interrupt handling                                                 */
 /* ------------------------------------------------------------------ */
 
-void RTX30MetalDriver::interruptHandler(void *owner, void *, int intIndex)
+void RTX30MetalDriver::interruptHandler(OSObject *owner, IOInterruptEventSource *sender, int intIndex)
 {
     auto *self = static_cast<RTX30MetalDriver *>(owner);
     if (!self)
@@ -538,19 +545,25 @@ IOReturn RTX30MetalDriver::fillInterruptInfo(RTX30InterruptInfo *out)
 
 IOReturn RTX30MetalDriver::enableInterrupt(uint32_t mask)
 {
-    WITH_HARDWARE({
-        /* Enable selected PMC interrupt sources (write 1 to set). */
-        ret = toIOReturn(rtx30_mmio_write(&fIO, NV_PMC_INTR_EN_SET_0, mask));
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret = toIOReturn(rtx30_mmio_write(&fIO, NV_PMC_INTR_EN_SET_0, mask));
+    IOLockUnlock(fLock);
     return ret;
 }
 
 IOReturn RTX30MetalDriver::disableInterrupt(uint32_t mask)
 {
-    WITH_HARDWARE({
-        uint32_t disable = mask;
-        ret = toIOReturn(rtx30_mmio_write(&fIO, NV_PMC_INTR_EN_CLR_0, disable));
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret = toIOReturn(rtx30_mmio_write(&fIO, NV_PMC_INTR_EN_CLR_0, mask));
+    IOLockUnlock(fLock);
     return ret;
 }
 
@@ -604,32 +617,28 @@ void RTX30MetalDriver::fillStatus(RTX30DriverStatus *out)
     IOLockUnlock(fLock);
 }
 
-/* Every hardware accessor runs under fLock and checks that we are still attached. */
-#define WITH_HARDWARE(expr)                          \
-    do {                                             \
-        IOReturn ret = kIOReturnNotAttached;         \
-        IOLockLock(fLock);                           \
-        if (fPCI && fBAR0) { expr; }                 \
-        IOLockUnlock(fLock);                         \
-        return ret;                                  \
-    } while (0)
+
 
 IOReturn RTX30MetalDriver::fillDeviceInfo(RTX30DeviceInfo *out)
 {
     bzero(out, sizeof(*out));
-    WITH_HARDWARE({
-        out->vendor_id = fPCI->configRead16(kIOPCIConfigVendorID);
-        out->device_id = fPCI->configRead16(kIOPCIConfigDeviceID);
-        out->subsystem_vendor_id = fPCI->configRead16(kIOPCIConfigSubSystemVendorID);
-        out->subsystem_device_id = fPCI->configRead16(kIOPCIConfigSubSystemID);
-        out->revision_id = fPCI->configRead8(kIOPCIConfigRevisionID);
-        out->bus = fPCI->getBusNumber();
-        out->device = fPCI->getDeviceNumber();
-        out->function = fPCI->getFunctionNumber();
-        const char *name = rtx30_device_name(out->device_id);
-        strlcpy(out->name, name ? name : "unknown", sizeof(out->name));
-        ret = kIOReturnSuccess;
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    out->vendor_id = fPCI->configRead16(kIOPCIConfigVendorID);
+    out->device_id = fPCI->configRead16(kIOPCIConfigDeviceID);
+    out->subsystem_vendor_id = fPCI->configRead16(kIOPCIConfigSubSystemVendorID);
+    out->subsystem_device_id = fPCI->configRead16(kIOPCIConfigSubSystemID);
+    out->revision_id = fPCI->configRead8(kIOPCIConfigRevisionID);
+    out->bus = fPCI->getBusNumber();
+    out->device = fPCI->getDeviceNumber();
+    out->function = fPCI->getFunctionNumber();
+    const char *name = rtx30_device_name(out->device_id);
+    strlcpy(out->name, name ? name : "unknown", sizeof(out->name));
+    IOLockUnlock(fLock);
+    return kIOReturnSuccess;
 }
 
 IOReturn RTX30MetalDriver::fillBarInfo(uint32_t index, RTX30BarInfo *out)
@@ -638,105 +647,156 @@ IOReturn RTX30MetalDriver::fillBarInfo(uint32_t index, RTX30BarInfo *out)
     if (index >= RTX30_MAX_BARS)
         return kIOReturnBadArgument;
     out->index = index;
-    WITH_HARDWARE({
-        /* Look up by config register: memory-index order is not BAR order. */
-        IODeviceMemory *mem = fPCI->getDeviceMemoryWithRegister(
-            static_cast<UInt8>(kIOPCIConfigBaseAddress0 + index * 4));
-        if (mem) {
-            out->present = 1;
-            out->base = mem->getPhysicalAddress();
-            out->size = mem->getLength();
-        }
-        ret = kIOReturnSuccess;
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IODeviceMemory *mem = fPCI->getDeviceMemoryWithRegister(
+        static_cast<UInt8>(kIOPCIConfigBaseAddress0 + index * 4));
+    if (mem) {
+        out->present = 1;
+        out->base = mem->getPhysicalAddress();
+        out->size = mem->getLength();
+    }
+    IOLockUnlock(fLock);
+    return kIOReturnSuccess;
 }
 
 IOReturn RTX30MetalDriver::fillChipInfo(RTX30ChipInfo *out)
 {
     bzero(out, sizeof(*out));
-    WITH_HARDWARE({
-        out->boot0 = fChip.boot0;
-        out->chipset = fChip.chipset;
-        out->revision = fChip.revision;
-        out->device_id = fPCI->configRead16(kIOPCIConfigDeviceID);
-        out->vbios_size = fVbios.size;
-        out->vbios_images = fVbios.image_count;
-        uint64_t value = 0;
-        if (rtx30_read_vram_bytes(&fIO, &value) == RTX30_OK)
-            out->vram_bytes = value;
-        if (rtx30_read_ptimer(&fIO, &value) == RTX30_OK)
-            out->ptimer_ns = value;
-        strlcpy(out->chip_name, rtx30_chipset_name(fChip.chipset), sizeof(out->chip_name));
-        ret = kIOReturnSuccess;
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    out->boot0 = fChip.boot0;
+    out->chipset = fChip.chipset;
+    out->revision = fChip.revision;
+    out->device_id = fPCI->configRead16(kIOPCIConfigDeviceID);
+    out->vbios_size = fVbios.size;
+    out->vbios_images = fVbios.image_count;
+    uint64_t value = 0;
+    if (rtx30_read_vram_bytes(&fIO, &value) == RTX30_OK)
+        out->vram_bytes = value;
+    if (rtx30_read_ptimer(&fIO, &value) == RTX30_OK)
+        out->ptimer_ns = value;
+    strlcpy(out->chip_name, rtx30_chipset_name(fChip.chipset), sizeof(out->chip_name));
+    IOLockUnlock(fLock);
+    return kIOReturnSuccess;
 }
 
 IOReturn RTX30MetalDriver::readReg(RTX30RegValue *reg)
 {
     /* Read-only mode exposes only the allowlist. */
-    WITH_HARDWARE(ret = toIOReturn(fWriteEnabled
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret = toIOReturn(fWriteEnabled
         ? rtx30_mmio_read(&fIO, reg->offset, &reg->value)
-        : rtx30_read_reg(&fIO, reg->offset, &reg->value)));
+        : rtx30_read_reg(&fIO, reg->offset, &reg->value));
+    IOLockUnlock(fLock);
+    return ret;
 }
 
 IOReturn RTX30MetalDriver::readConfig(RTX30RegValue *reg)
 {
     if ((reg->offset & 3u) || reg->offset > 0xFCu)
         return kIOReturnBadArgument;
-    WITH_HARDWARE({
-        reg->value = fPCI->configRead32(static_cast<UInt8>(reg->offset));
-        ret = kIOReturnSuccess;
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    reg->value = fPCI->configRead32(static_cast<UInt8>(reg->offset));
+    IOLockUnlock(fLock);
+    return kIOReturnSuccess;
 }
 
 IOReturn RTX30MetalDriver::readVbios(uint64_t offset, RTX30VbiosChunk *out)
 {
     bzero(out, sizeof(*out));
-    WITH_HARDWARE({
-        if (!fVbios.size) {
-            ret = kIOReturnNotFound;
-        } else if (offset >= fVbios.size || (offset & 3u)) {
-            ret = kIOReturnBadArgument;
-        } else {
-            out->offset = static_cast<uint32_t>(offset);
-            out->total = fVbios.size;
-            out->length = fVbios.size - out->offset;
-            if (out->length > RTX30_VBIOS_CHUNK)
-                out->length = RTX30_VBIOS_CHUNK;
-            ret = toIOReturn(rtx30_vbios_read(&fIO, &fVbios, out->offset,
-                                              out->data, out->length));
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!fVbios.size) {
+        ret = kIOReturnNotFound;
+    } else if (offset >= fVbios.size || (offset & 3u)) {
+        ret = kIOReturnBadArgument;
+    } else {
+        out->offset = static_cast<uint32_t>(offset);
+        out->total = fVbios.size;
+        out->length = fVbios.size - out->offset;
+        if (out->length > RTX30_VBIOS_CHUNK)
+            out->length = RTX30_VBIOS_CHUNK;
+        ret = toIOReturn(rtx30_vbios_read(&fIO, &fVbios, out->offset,
+                                          out->data, out->length));
+    }
+    IOLockUnlock(fLock);
+    return ret;
 }
 
 IOReturn RTX30MetalDriver::writeReg(const RTX30RegValue *reg)
 {
-    WITH_HARDWARE(ret = toIOReturn(rtx30_mmio_write(&fIO, reg->offset, reg->value)));
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret = toIOReturn(rtx30_mmio_write(&fIO, reg->offset, reg->value));
+    IOLockUnlock(fLock);
+    return ret;
 }
 
 IOReturn RTX30MetalDriver::vramAlloc(uint64_t size, const void *owner, uint64_t *address)
 {
-    WITH_HARDWARE(ret = !fWriteEnabled ? kIOReturnNotPermitted
-                      : toIOReturn(rtx30_heap_alloc(&fHeap, size, owner, address)));
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret = !fWriteEnabled ? kIOReturnNotPermitted
+                      : toIOReturn(rtx30_heap_alloc(&fHeap, size, owner, address));
+    IOLockUnlock(fLock);
+    return ret;
 }
 
 IOReturn RTX30MetalDriver::vramFree(uint64_t address, const void *owner)
 {
-    WITH_HARDWARE(ret = toIOReturn(rtx30_heap_free(&fHeap, address, owner)));
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret = toIOReturn(rtx30_heap_free(&fHeap, address, owner));
+    IOLockUnlock(fLock);
+    return ret;
 }
 
 IOReturn RTX30MetalDriver::vramCopy(RTX30VramChunk *chunk, const void *owner, bool toVram)
 {
     if (chunk->length > RTX30_VRAM_CHUNK)
         return kIOReturnBadArgument;
-    WITH_HARDWARE({
-        const rtx30_block *block = rtx30_heap_find(&fHeap, chunk->address, owner);
-        if (!block || chunk->offset > block->size || chunk->length > block->size - chunk->offset)
-            ret = kIOReturnBadArgument;
-        else
-            ret = toIOReturn(rtx30_vram_copy(&fIO, fVramSize, block->addr + chunk->offset,
-                                             chunk->data, chunk->length, toVram));
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    const rtx30_block *block = rtx30_heap_find(&fHeap, chunk->address, owner);
+    if (!block || chunk->offset > block->size || chunk->length > block->size - chunk->offset)
+        ret = kIOReturnBadArgument;
+    else
+        ret = toIOReturn(rtx30_vram_copy(&fIO, fVramSize, block->addr + chunk->offset,
+                                         chunk->data, chunk->length, toVram));
+    IOLockUnlock(fLock);
+    return ret;
 }
 
 RTX30Dma *RTX30MetalDriver::findDma(uint64_t handle, const void *owner)
@@ -763,47 +823,58 @@ IOReturn RTX30MetalDriver::dmaAlloc(uint64_t size, const void *owner,
     if (!size || size > (64ull << 20))
         return kIOReturnBadArgument;
     size = (size + PAGE_SIZE - 1) & ~static_cast<uint64_t>(PAGE_SIZE - 1);
-    WITH_HARDWARE({
-        RTX30Dma *slot = nullptr;
-        for (int i = 0; i < RTX30_MAX_DMA && !slot; i++)
-            if (!fDma[i].memory)
-                slot = &fDma[i];
-        ret = !fWriteEnabled ? kIOReturnNotPermitted : kIOReturnNoResources;
-        if (fWriteEnabled && slot) {
-            ret = kIOReturnNoMemory;
-            slot->memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-                kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryKernelUserShared,
-                size, 0x00007FFFFFFFF000ull);
-            /* Ask the DMA engine for up to RTX30_MAX_DMA_SEGS scatter-gather segments. */
-            slot->command = IODMACommand::withSpecification(kIODMACommandOutputHost64, 47, 0,
-                IODMACommand::kMapped, 0, RTX30_MAX_DMA_SEGS);
-            if (slot->memory && slot->command) {
-                bzero(slot->memory->getBytesNoCopy(), size);
-                ret = slot->command->setMemoryDescriptor(slot->memory);
-                if (ret == kIOReturnSuccess)
-                    ret = dmaPrepareSegments(slot) ? kIOReturnSuccess : kIOReturnDMAError;
-                if (ret == kIOReturnSuccess) {
-                    slot->owner = owner;
-                    slot->handle = fNextDmaHandle++;
-                    slot->busAddress = slot->segments[0].fIOVMAddr;
-                    *handle = slot->handle;
-                    *busAddress = slot->busAddress;
-                }
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    struct RTX30Dma *slot = nullptr;
+    for (int i = 0; i < RTX30_MAX_DMA && !slot; i++)
+        if (!fDma[i].memory)
+            slot = &fDma[i];
+    ret = !fWriteEnabled ? kIOReturnNotPermitted : kIOReturnNoResources;
+    if (fWriteEnabled && slot) {
+        ret = kIOReturnNoMemory;
+        slot->memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+            kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryKernelUserShared,
+            size, 0x00007FFFFFFFF000ull);
+        /* Ask the DMA engine for up to RTX30_MAX_DMA_SEGS scatter-gather segments. */
+        slot->command = IODMACommand::withSpecification(kIODMACommandOutputHost64, 47, 0,
+            IODMACommand::kMapped, 0, RTX30_MAX_DMA_SEGS);
+        if (slot->memory && slot->command) {
+            bzero(slot->memory->getBytesNoCopy(), size);
+            ret = slot->command->setMemoryDescriptor(slot->memory);
+            if (ret == kIOReturnSuccess)
+                ret = dmaPrepareSegments(slot) ? kIOReturnSuccess : kIOReturnDMAError;
+            if (ret == kIOReturnSuccess) {
+                slot->owner = owner;
+                slot->handle = fNextDmaHandle++;
+                slot->busAddress = slot->segments[0].fIOVMAddr;
+                *handle = slot->handle;
+                *busAddress = slot->busAddress;
             }
-            if (ret != kIOReturnSuccess)
-                releaseDma(slot);
         }
-    });
+        if (ret != kIOReturnSuccess)
+            releaseDma(slot);
+    }
+    IOLockUnlock(fLock);
+    return ret;
 }
 
 IOReturn RTX30MetalDriver::dmaFree(uint64_t handle, const void *owner)
 {
-    WITH_HARDWARE({
-        RTX30Dma *dma = findDma(handle, owner);
-        if (dma)
-            releaseDma(dma);
-        ret = dma ? kIOReturnSuccess : kIOReturnBadArgument;
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    struct RTX30Dma *dma = findDma(handle, owner);
+    if (dma)
+        releaseDma(dma);
+    IOReturn ret = dma ? kIOReturnSuccess : kIOReturnBadArgument;
+    IOLockUnlock(fLock);
+    return ret;
 }
 
 /* Returns a retained descriptor for IOConnectMapMemory. */
@@ -826,36 +897,46 @@ IOMemoryDescriptor *RTX30MetalDriver::dmaCopyDescriptor(uint64_t handle, const v
 
 IOReturn RTX30MetalDriver::gspBoot(uint32_t timeout_ms, uint32_t *result)
 {
-    WITH_HARDWARE({
-        if (!fWriteEnabled) {
-            ret = kIOReturnNotPermitted;
-        } else {
-            int rc = rtx30_gsp_wait_boot(&fIO, timeout_ms);
-            fGspReady = (rc == RTX30_OK);
-            if (result)
-                *result = (rc == RTX30_OK) ? 0u : (uint32_t)(-rc);
-            ret = toIOReturn(rc);
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!fWriteEnabled) {
+        ret = kIOReturnNotPermitted;
+    } else {
+        int rc = rtx30_gsp_wait_boot(&fIO, timeout_ms);
+        fGspReady = (rc == RTX30_OK);
+        if (result)
+            *result = (rc == RTX30_OK) ? 0u : (uint32_t)(-rc);
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
 IOReturn RTX30MetalDriver::gspRpc(const RTX30GspRpc *rpc)
 {
-    WITH_HARDWARE({
-        if (!fWriteEnabled) {
-            ret = kIOReturnNotPermitted;
-        } else if (!fGspReady) {
-            ret = kIOReturnNotAvailable;
-        } else {
-            uint32_t out = 0;
-            int rc = rtx30_gsp_rpc(&fIO, rpc->cmd, rpc->arg0, rpc->arg1, &out);
-            RTX30GspRpc reply = *rpc;
-            reply.out = out;
-            /* The struct output is written by the caller's dispatch wrapper. */
-            ret = toIOReturn(rc);
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!fWriteEnabled) {
+        ret = kIOReturnNotPermitted;
+    } else if (!fGspReady) {
+        ret = kIOReturnUnsupported;
+    } else {
+        uint32_t out = 0;
+        int rc = rtx30_gsp_rpc(&fIO, rpc->cmd, rpc->arg0, rpc->arg1, &out);
+        RTX30GspRpc reply = *rpc;
+        reply.out = out;
+        /* The struct output is written by the caller's dispatch wrapper. */
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
@@ -865,90 +946,93 @@ IOReturn RTX30MetalDriver::gspRpc(const RTX30GspRpc *rpc)
 
 IOReturn RTX30MetalDriver::channelCreate(uint32_t engine, uint64_t *channel_id)
 {
-    WITH_HARDWARE({
-        if (!fWriteEnabled) {
-            ret = kIOReturnNotPermitted;
-        } else if (!channel_id) {
-            ret = kIOReturnBadArgument;
+    if (!channel_id)
+        return kIOReturnBadArgument;
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!fWriteEnabled) {
+        ret = kIOReturnNotPermitted;
+    } else if (!fGfwReady) {
+        ret = kIOReturnUnsupported;
+    } else {
+        /* Allocate pushbuffer from VRAM heap. */
+        uint32_t pushbuf_dwords = 4096u; /* 16 KiB pushbuffer */
+        rtx30_channel ch;
+        int rc = rtx30_channel_create(&fIO, &fHeap, engine, pushbuf_dwords, &ch);
+        if (rc == RTX30_OK) {
+            *channel_id = ch;
+            ret = kIOReturnSuccess;
         } else {
-            /* Allocate a physically contiguous pushbuffer via the DMA path. */
-            uint64_t handle = 0, bus_addr = 0;
-            uint32_t pushbuf_dwords = 4096u; /* 16 KiB pushbuffer */
-            uint64_t pushbuf_size = (uint64_t)pushbuf_dwords * 4u;
-
-            IOReturn drc = dmaAlloc(pushbuf_size, this, &handle, &bus_addr);
-            if (drc != kIOReturnSuccess) {
-                ret = drc;
-            } else {
-                int rc = rtx30_channel_create(&fIO, engine, bus_addr, pushbuf_dwords,
-                                              (rtx30_channel *)channel_id);
-                if (rc != RTX30_OK) {
-                    dmaFree(handle, this);
-                    ret = toIOReturn(rc);
-                } else {
-                    *channel_id = handle; /* reuse DMA handle as channel id */
-                    ret = kIOReturnSuccess;
-                }
-            }
+            ret = toIOReturn(rc);
         }
-    });
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
 IOReturn RTX30MetalDriver::channelSubmit(const RTX30ChannelSubmit *submit,
                                          uint32_t *result)
 {
-    WITH_HARDWARE({
-        if (!fWriteEnabled) {
-            ret = kIOReturnNotPermitted;
-        } else if (!submit || !result) {
-            ret = kIOReturnBadArgument;
-        } else {
-            /* Look up the channel by DMA handle to get its bus address. */
-            RTX30Dma *dma = findDma(submit->channel_id, this);
-            if (!dma) {
-                ret = kIOReturnBadArgument;
-            } else {
-                int rc = rtx30_channel_submit(&fIO, (rtx30_channel)submit->channel_id,
-                                              submit->gp_get, dma->busAddress,
-                                              submit->dwords);
-                *result = (rc == RTX30_OK) ? 0u : (uint32_t)(-rc);
-                ret = toIOReturn(rc);
-            }
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!fWriteEnabled) {
+        ret = kIOReturnNotPermitted;
+    } else if (!submit || !result) {
+        ret = kIOReturnBadArgument;
+    } else {
+        int rc = rtx30_channel_submit(&fIO, (rtx30_channel)submit->channel_id,
+                                      submit->pushbuf_va, submit->dwords);
+        *result = (rc == RTX30_OK) ? 0u : (uint32_t)(-rc);
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
 IOReturn RTX30MetalDriver::channelWaitIdle(uint32_t channel_id, uint32_t timeout_ms,
                                            uint32_t *result)
 {
-    WITH_HARDWARE({
-        if (!channel_id || !result) {
-            ret = kIOReturnBadArgument;
-        } else {
-            int rc = rtx30_channel_wait_idle(&fIO, (rtx30_channel)channel_id, timeout_ms);
-            *result = (rc == RTX30_OK) ? 0u : (uint32_t)(-rc);
-            ret = toIOReturn(rc);
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!channel_id || !result) {
+        ret = kIOReturnBadArgument;
+    } else {
+        int rc = rtx30_channel_wait_idle(&fIO, (rtx30_channel)channel_id, timeout_ms);
+        *result = (rc == RTX30_OK) ? 0u : (uint32_t)(-rc);
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
 IOReturn RTX30MetalDriver::channelDestroy(uint32_t channel_id, uint32_t *result)
 {
-    WITH_HARDWARE({
-        if (!channel_id || !result) {
-            ret = kIOReturnBadArgument;
-        } else {
-            int rc = rtx30_channel_destroy(&fIO, (rtx30_channel)channel_id);
-            if (rc == RTX30_OK) {
-                dmaFree(channel_id, this);
-            }
-            *result = (rc == RTX30_OK) ? 0u : (uint32_t)(-rc);
-            ret = toIOReturn(rc);
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!channel_id || !result) {
+        ret = kIOReturnBadArgument;
+    } else {
+        int rc = rtx30_channel_destroy(&fIO, &fHeap, (rtx30_channel)channel_id);
+        *result = (rc == RTX30_OK) ? 0u : (uint32_t)(-rc);
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
@@ -958,46 +1042,61 @@ IOReturn RTX30MetalDriver::channelDestroy(uint32_t channel_id, uint32_t *result)
 
 IOReturn RTX30MetalDriver::gpuReset(uint32_t engine_mask, bool assert, uint32_t *result)
 {
-    WITH_HARDWARE({
-        if (!fWriteEnabled) {
-            ret = kIOReturnNotPermitted;
-        } else if (!result) {
-            ret = kIOReturnBadArgument;
-        } else {
-            int rc = rtx30_engine_reset(&fIO, engine_mask, assert);
-            *result = (rc == RTX30_OK) ? 0u : (uint32_t)(-rc);
-            ret = toIOReturn(rc);
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!fWriteEnabled) {
+        ret = kIOReturnNotPermitted;
+    } else if (!result) {
+        ret = kIOReturnBadArgument;
+    } else {
+        int rc = rtx30_engine_reset(&fIO, engine_mask, assert);
+        *result = (rc == RTX30_OK) ? 0u : (uint32_t)(-rc);
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
 IOReturn RTX30MetalDriver::readThermal(int32_t *millic)
 {
-    WITH_HARDWARE({
-        if (!millic) {
-            ret = kIOReturnBadArgument;
-        } else {
-            int rc = rtx30_read_thermal(&fIO, millic);
-            ret = toIOReturn(rc);
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!millic) {
+        ret = kIOReturnBadArgument;
+    } else {
+        int rc = rtx30_read_thermal(&fIO, millic);
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
 IOReturn RTX30MetalDriver::grInit(uint32_t *result)
 {
-    WITH_HARDWARE({
-        if (!fWriteEnabled) {
-            ret = kIOReturnNotPermitted;
-        } else if (!result) {
-            ret = kIOReturnBadArgument;
-        } else {
-            int rc = rtx30_gr_init(&fIO);
-            *result = (rc == RTX30_OK) ? 0u : (uint32_t)(-rc);
-            ret = toIOReturn(rc);
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!fWriteEnabled) {
+        ret = kIOReturnNotPermitted;
+    } else if (!result) {
+        ret = kIOReturnBadArgument;
+    } else {
+        int rc = rtx30_gr_init(&fIO);
+        *result = (rc == RTX30_OK) ? 0u : (uint32_t)(-rc);
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
@@ -1007,86 +1106,111 @@ IOReturn RTX30MetalDriver::grInit(uint32_t *result)
 
 IOReturn RTX30MetalDriver::mmuAllocPagetable(uint64_t *pgt_base)
 {
-    WITH_HARDWARE({
-        if (!fWriteEnabled) {
-            ret = kIOReturnNotPermitted;
-        } else if (!pgt_base) {
-            ret = kIOReturnBadArgument;
-        } else if (!fGfwReady) {
-            ret = kIOReturnNotAvailable;
-        } else {
-            int rc = rtx30_mmu_alloc_pagetable(&fIO, pgt_base);
-            ret = toIOReturn(rc);
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!fWriteEnabled) {
+        ret = kIOReturnNotPermitted;
+    } else if (!pgt_base) {
+        ret = kIOReturnBadArgument;
+    } else if (!fGfwReady) {
+        ret = kIOReturnUnsupported;
+    } else {
+        int rc = rtx30_mmu_alloc_pagetable(&fIO, pgt_base);
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
 IOReturn RTX30MetalDriver::mmuMapPage(const RTX30MmuMapPage *map)
 {
-    WITH_HARDWARE({
-        if (!fWriteEnabled) {
-            ret = kIOReturnNotPermitted;
-        } else if (!map) {
-            ret = kIOReturnBadArgument;
-        } else if (!fGfwReady) {
-            ret = kIOReturnNotAvailable;
-        } else {
-            int rc = rtx30_mmu_map_page(&fIO, map->pgt_base, map->gpu_va, map->bus_addr, map->flags);
-            ret = toIOReturn(rc);
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!fWriteEnabled) {
+        ret = kIOReturnNotPermitted;
+    } else if (!map) {
+        ret = kIOReturnBadArgument;
+    } else if (!fGfwReady) {
+        ret = kIOReturnUnsupported;
+    } else {
+        int rc = rtx30_mmu_map_page(&fIO, map->pgt_base, map->gpu_va, map->bus_addr, map->flags);
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
 IOReturn RTX30MetalDriver::mmuUnmapPage(const RTX30MmuMapPage *map)
 {
-    WITH_HARDWARE({
-        if (!fWriteEnabled) {
-            ret = kIOReturnNotPermitted;
-        } else if (!map) {
-            ret = kIOReturnBadArgument;
-        } else if (!fGfwReady) {
-            ret = kIOReturnNotAvailable;
-        } else {
-            int rc = rtx30_mmu_unmap_page(&fIO, map->pgt_base, map->gpu_va);
-            ret = toIOReturn(rc);
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!fWriteEnabled) {
+        ret = kIOReturnNotPermitted;
+    } else if (!map) {
+        ret = kIOReturnBadArgument;
+    } else if (!fGfwReady) {
+        ret = kIOReturnUnsupported;
+    } else {
+        int rc = rtx30_mmu_unmap_page(&fIO, map->pgt_base, map->gpu_va);
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
 IOReturn RTX30MetalDriver::mmuMapRange(const RTX30MmuMapRange *map)
 {
-    WITH_HARDWARE({
-        if (!fWriteEnabled) {
-            ret = kIOReturnNotPermitted;
-        } else if (!map) {
-            ret = kIOReturnBadArgument;
-        } else if (!fGfwReady) {
-            ret = kIOReturnNotAvailable;
-        } else {
-            int rc = rtx30_mmu_map_range(&fIO, map->pgt_base, map->gpu_va, map->bus_addr, map->size, map->flags);
-            ret = toIOReturn(rc);
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!fWriteEnabled) {
+        ret = kIOReturnNotPermitted;
+    } else if (!map) {
+        ret = kIOReturnBadArgument;
+    } else if (!fGfwReady) {
+        ret = kIOReturnUnsupported;
+    } else {
+        int rc = rtx30_mmu_map_range(&fIO, map->pgt_base, map->gpu_va, map->bus_addr, map->size, map->flags);
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 
 IOReturn RTX30MetalDriver::mmuUnmapRange(const RTX30MmuMapRange *map)
 {
-    WITH_HARDWARE({
-        if (!fWriteEnabled) {
-            ret = kIOReturnNotPermitted;
-        } else if (!map) {
-            ret = kIOReturnBadArgument;
-        } else if (!fGfwReady) {
-            ret = kIOReturnNotAvailable;
-        } else {
-            int rc = rtx30_mmu_unmap_range(&fIO, map->pgt_base, map->gpu_va, map->size);
-            ret = toIOReturn(rc);
-        }
-    });
+    IOLockLock(fLock);
+    if (!(fPCI && fBAR0)) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    IOReturn ret;
+    if (!fWriteEnabled) {
+        ret = kIOReturnNotPermitted;
+    } else if (!map) {
+        ret = kIOReturnBadArgument;
+    } else if (!fGfwReady) {
+        ret = kIOReturnUnsupported;
+    } else {
+        int rc = rtx30_mmu_unmap_range(&fIO, map->pgt_base, map->gpu_va, map->size);
+        ret = toIOReturn(rc);
+    }
+    IOLockUnlock(fLock);
     return ret;
 }
 

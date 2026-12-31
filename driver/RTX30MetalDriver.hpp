@@ -119,8 +119,6 @@ private:
     /* BAR1 VRAM aperture */
     bool mapBar1(void);
     void unmapBar1(void);
-    IOReturn readVramBar1(uint64_t offset, uint32_t *value);
-    IOReturn writeVramBar1(uint64_t offset, uint32_t value);
 
     /* DMA helpers */
     bool dmaPrepareSegments(RTX30Dma *dma);
@@ -137,7 +135,7 @@ private:
     void disableMsi(void);
 
     /* Interrupt handling */
-    static void interruptHandler(void *owner, void *interruptSource, int intIndex);
+    static void interruptHandler(OSObject *owner, IOInterruptEventSource *sender, int intIndex);
     void handleInterrupt(void);
     void processPmcInterrupt(uint32_t intrStatus);
     void processFaultInterrupt(void);
