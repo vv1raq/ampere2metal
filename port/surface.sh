@@ -4,11 +4,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OGKM="${OGKM:-$ROOT/build/open-gpu-kernel-modules}"
 OUT="$ROOT/build/port"
+rm -rf "$OUT"
 mkdir -p "$OUT"
 FLAGS=(-std=c++17 -Wall -Wextra -Wno-unused-parameter -c -DNVRM -DNV_VERSION_STRING='"615.78.08"'
        -I"$ROOT/port/check" -I"$ROOT/port" -I"$OGKM/kernel-open/common/inc"
        -I"$OGKM/src/common/sdk/nvidia/inc" -I"$OGKM/src/common/inc")
-for f in nv_os_xnu nv_firmware_xnu; do
+for f in nv_os_xnu nv_os_sync_xnu nv_os_absent_xnu nv_firmware_xnu; do
     g++ "${FLAGS[@]}" "$ROOT/port/$f.cpp" -o "$OUT/$f.o"
 done
 nm -u "$OGKM/src/nvidia/_out/Linux_x86_64/nv-kernel.o" | awk '{print $2}' |
