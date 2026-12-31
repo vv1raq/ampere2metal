@@ -31,7 +31,7 @@
 
 static void usage(const char *argv0) {
     fprintf(stderr,
-            "Usage: %s <status|info|bars|chip|vbios|read|write|vram-test|dma-test|cfg32> [args]\n"
+            "Usage: %s <status|info|bars|chip|vbios|read|write|vram-test|dma-test|cfg32|gsp-boot|channel-create|channel-submit|channel-wait|channel-destroy|gpu-reset|read-thermal|gr-init> [args]\n"
             "\n"
             "Commands:\n"
             "  chip          Chipset, VRAM size, timer, VBIOS\n"
@@ -40,7 +40,18 @@ static void usage(const char *argv0) {
             "  info          Show PCI device identity\n"
             "  bars          Show BAR descriptors (0-%d)\n"
             "  read <off>    Read allowlisted BAR0 register (hex offset, e.g. 0x0)\n"
-            "  cfg32 <off>   Read PCI config dword (4-byte aligned, 0x00-0xFC)\n",
+            "  cfg32 <off>   Read PCI config dword (4-byte aligned, 0x00-0xFC)\n"
+            "  gsp-boot <ms> Boot GSP-RM firmware (timeout in ms)\n"
+            "  channel-create <engine>  Create a command channel on engine\n"
+            "  channel-submit <chan> <gp_get> <pushbuf_va> <dwords>  Submit pushbuffer\n"
+            "  channel-wait <chan> <ms> Wait for channel idle\n"
+            "  channel-destroy <chan>  Destroy a command channel\n"
+            "  gpu-reset <mask> <assert>  Reset GPU engine (assert=0/1)\n"
+            "  read-thermal  Read GPU thermal sensor\n"
+            "  gr-init       Initialize GR/compute engine\n"
+            "\n"
+            "write, vram-test and dma-test need boot-arg rtx30_write=1. A wrong MMIO\n"
+            "write can hang the GPU or panic the machine.\n",
             argv0, RTX30_MAX_BARS - 1);
 }
 
@@ -268,6 +279,178 @@ static int cmd_cfg32(io_connect_t conn, const char *offsetStr) {
     return 0;
 }
 
+static int cmd_gsp_boot(io_connect_t conn, const char *timeoutStr) {
+    if (!timeoutStr) {
+        fprintf(stderr, "error: gsp-boot requires a timeout in ms\n");
+        return 2;
+    }
+    char *end = NULL;
+    unsigned long ms = strtoul(timeoutStr, &end, 0);
+    if (!end || *end != '\0') {
+        fprintf(stderr, "error: invalid timeout '%s'\n", timeoutStr);
+        return 2;
+    }
+    uint64_t out = 0;
+    uint32_t count = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, kRTX30UCGspBoot,
+                                                 &ms, 1, &out, &count);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "error: gsp-boot failed: 0x%x (%s)\n", kr, mach_error_string(kr));
+        return 1;
+    }
+    printf("GSP boot result: %llu\n", (unsigned long long)out);
+    return 0;
+}
+
+static int cmd_channel_create(io_connect_t conn, const char *engineStr) {
+    if (!engineStr) {
+        fprintf(stderr, "error: channel-create requires an engine index\n");
+        return 2;
+    }
+    char *end = NULL;
+    unsigned long engine = strtoul(engineStr, &end, 0);
+    if (!end || *end != '\0') {
+        fprintf(stderr, "error: invalid engine '%s'\n", engineStr);
+        return 2;
+    }
+    uint64_t out = 0;
+    uint32_t count = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, kRTX30UCChannelCreate,
+                                                 &engine, 1, &out, &count);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "error: channel-create failed: 0x%x (%s)\n", kr, mach_error_string(kr));
+        return 1;
+    }
+    printf("Channel created: id=%llu\n", (unsigned long long)out);
+    return 0;
+}
+
+static int cmd_channel_submit(io_connect_t conn,
+                              const char *chanStr, const char *gpStr,
+                              const char *vaStr, const char *dwordsStr) {
+    if (!chanStr || !gpStr || !vaStr || !dwordsStr) {
+        fprintf(stderr, "error: channel-submit requires <chan> <gp_get> <pushbuf_va> <dwords>\n");
+        return 2;
+    }
+    char *end = NULL;
+    uint32_t channel_id = (uint32_t)strtoul(chanStr, &end, 0);
+    if (!end || *end != '\0') { fprintf(stderr, "error: invalid channel\n"); return 2; }
+    uint64_t gp_get = strtoull(gpStr, &end, 0);
+    if (!end || *end != '\0') { fprintf(stderr, "error: invalid gp_get\n"); return 2; }
+    uint64_t pushbuf_va = strtoull(vaStr, &end, 0);
+    if (!end || *end != '\0') { fprintf(stderr, "error: invalid pushbuf_va\n"); return 2; }
+    uint32_t dwords = (uint32_t)strtoul(dwordsStr, &end, 0);
+    if (!end || *end != '\0') { fprintf(stderr, "error: invalid dwords\n"); return 2; }
+
+    RTX30ChannelSubmit sub = { channel_id, gp_get, pushbuf_va, dwords };
+    uint32_t result = 0;
+    kern_return_t kr = IOConnectCallStructMethod(conn, kRTX30UCChannelSubmit,
+                                                 &sub, sizeof(sub), &result, &count);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "error: channel-submit failed: 0x%x (%s)\n", kr, mach_error_string(kr));
+        return 1;
+    }
+    printf("Channel submit result: %u\n", result);
+    return 0;
+}
+
+static int cmd_channel_wait(io_connect_t conn,
+                            const char *chanStr, const char *msStr) {
+    if (!chanStr || !msStr) {
+        fprintf(stderr, "error: channel-wait requires <chan> <ms>\n");
+        return 2;
+    }
+    char *end = NULL;
+    uint32_t channel_id = (uint32_t)strtoul(chanStr, &end, 0);
+    if (!end || *end != '\0') { fprintf(stderr, "error: invalid channel\n"); return 2; }
+    uint32_t ms = (uint32_t)strtoul(msStr, &end, 0);
+    if (!end || *end != '\0') { fprintf(stderr, "error: invalid ms\n"); return 2; }
+
+    uint64_t scalars[2] = { channel_id, ms };
+    uint64_t out = 0;
+    uint32_t count = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, kRTX30UCChannelWaitIdle,
+                                                 scalars, 2, &out, &count);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "error: channel-wait failed: 0x%x (%s)\n", kr, mach_error_string(kr));
+        return 1;
+    }
+    printf("Channel wait result: %llu\n", (unsigned long long)out);
+    return 0;
+}
+
+static int cmd_channel_destroy(io_connect_t conn, const char *chanStr) {
+    if (!chanStr) {
+        fprintf(stderr, "error: channel-destroy requires a channel id\n");
+        return 2;
+    }
+    char *end = NULL;
+    uint32_t channel_id = (uint32_t)strtoul(chanStr, &end, 0);
+    if (!end || *end != '\0') { fprintf(stderr, "error: invalid channel\n"); return 2; }
+
+    uint64_t out = 0;
+    uint32_t count = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, kRTX30UCChannelDestroy,
+                                                 &channel_id, 1, &out, &count);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "error: channel-destroy failed: 0x%x (%s)\n", kr, mach_error_string(kr));
+        return 1;
+    }
+    printf("Channel destroy result: %llu\n", (unsigned long long)out);
+    return 0;
+}
+
+static int cmd_gpu_reset(io_connect_t conn,
+                         const char *maskStr, const char *assertStr) {
+    if (!maskStr || !assertStr) {
+        fprintf(stderr, "error: gpu-reset requires <mask> <assert>\n");
+        return 2;
+    }
+    char *end = NULL;
+    uint32_t mask = (uint32_t)strtoul(maskStr, &end, 0);
+    if (!end || *end != '\0') { fprintf(stderr, "error: invalid mask\n"); return 2; }
+    uint32_t assert = (uint32_t)strtoul(assertStr, &end, 0);
+    if (!end || *end != '\0') { fprintf(stderr, "error: invalid assert\n"); return 2; }
+
+    uint64_t scalars[2] = { mask, assert };
+    uint64_t out = 0;
+    uint32_t count = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, kRTX30UCGpuReset,
+                                                 scalars, 2, &out, &count);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "error: gpu-reset failed: 0x%x (%s)\n", kr, mach_error_string(kr));
+        return 1;
+    }
+    printf("GPU reset result: %llu\n", (unsigned long long)out);
+    return 0;
+}
+
+static int cmd_read_thermal(io_connect_t conn) {
+    uint64_t out = 0;
+    uint32_t count = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, kRTX30UCReadThermal,
+                                                 NULL, 0, &out, &count);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "error: read-thermal failed: 0x%x (%s)\n", kr, mach_error_string(kr));
+        return 1;
+    }
+    printf("Thermal: %lld millic\n", (long long)(int32_t)out);
+    return 0;
+}
+
+static int cmd_gr_init(io_connect_t conn) {
+    uint64_t out = 0;
+    uint32_t count = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, kRTX30UCGrInit,
+                                                 NULL, 0, &out, &count);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "error: gr-init failed: 0x%x (%s)\n", kr, mach_error_string(kr));
+        return 1;
+    }
+    printf("GR init result: %llu\n", (unsigned long long)out);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         usage(argv[0]);
@@ -301,6 +484,27 @@ int main(int argc, char **argv) {
         rc = cmd_read(conn, argc >= 3 ? argv[2] : NULL);
     } else if (strcmp(cmd, "cfg32") == 0) {
         rc = cmd_cfg32(conn, argc >= 3 ? argv[2] : NULL);
+    } else if (strcmp(cmd, "gsp-boot") == 0) {
+        rc = cmd_gsp_boot(conn, argc >= 3 ? argv[2] : NULL);
+    } else if (strcmp(cmd, "channel-create") == 0) {
+        rc = cmd_channel_create(conn, argc >= 3 ? argv[2] : NULL);
+    } else if (strcmp(cmd, "channel-submit") == 0) {
+        rc = cmd_channel_submit(conn, argc >= 3 ? argv[2] : NULL,
+                                argc >= 4 ? argv[3] : NULL,
+                                argc >= 5 ? argv[4] : NULL,
+                                argc >= 6 ? argv[5] : NULL);
+    } else if (strcmp(cmd, "channel-wait") == 0) {
+        rc = cmd_channel_wait(conn, argc >= 3 ? argv[2] : NULL,
+                              argc >= 4 ? argv[3] : NULL);
+    } else if (strcmp(cmd, "channel-destroy") == 0) {
+        rc = cmd_channel_destroy(conn, argc >= 3 ? argv[2] : NULL);
+    } else if (strcmp(cmd, "gpu-reset") == 0) {
+        rc = cmd_gpu_reset(conn, argc >= 3 ? argv[2] : NULL,
+                           argc >= 4 ? argv[3] : NULL);
+    } else if (strcmp(cmd, "read-thermal") == 0) {
+        rc = cmd_read_thermal(conn);
+    } else if (strcmp(cmd, "gr-init") == 0) {
+        rc = cmd_gr_init(conn);
     } else {
         usage(argv[0]);
         rc = 2;

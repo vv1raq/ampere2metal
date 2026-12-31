@@ -20,12 +20,12 @@ KEXT_CXXFLAGS := -std=c++17 -Wall -Wextra -Wno-deprecated-declarations \
 
 KEXT_CFLAGS := -arch x86_64 -Wall -Wextra -fno-builtin -fno-common -mkernel \
 	-I$(KERNEL_HEADERS) -DKERNEL -DAPPLE
-# PCI match for your card, e.g. 0x250410de. Default matches nothing.
-DEVICE_ID ?= 0x00000000
+# PCI match for your card, e.g. 0x250410de (RTX 3060, 10de:2504).
+DEVICE_ID ?= 0x250410de
 
 KEXT_LDFLAGS := -lkmodc++ -lkmod -lcc_kext
 
-.PHONY: test all clean runtime runtime-test init demo probe probe-real ctl kext kext-info
+.PHONY: test all clean runtime runtime-test init demo probe probe-real ctl kext kext-info level-a-test
 
 all: runtime
 
@@ -47,6 +47,10 @@ init:
 
 demo:
 	$(CARGO) run --manifest-path runtime/Cargo.toml --bin rtx30-sim-demo
+
+# Level A integration test (simulator backend)
+level-a-test:
+	$(CARGO) test --manifest-path runtime/Cargo.toml -- level_a_integration --nocapture
 
 probe:
 	./tools/probe_rtx30_macos.sh

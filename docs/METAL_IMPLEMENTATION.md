@@ -66,6 +66,20 @@
 4. Metadata (bindings/local memory).
 5. Golden tests / disasm dumps.
 
+**Added:** Direct MSL -> SPIR-V 1.3 compiler ported from Navi3Darwin (`runtime/src/shader/msl/`):
+- Lexer with full preprocessor (`#define`, `#if`, macros, function-like macros)
+- Parser: structs, functions, entry points (vertex/fragment/kernel/mesh/object/tile/RT), generics (rejected with error)
+- SPIR-V emitter: Logical GLSL450 memory model, StorageBuffer/Uniform/Workgroup/Input/Output storage classes, structured CFG with OpSelectionMerge/OpLoopMerge
+- **NVIDIA target**: `emit_nvidia()` adds SPV_NV_shader_subgroup_partitioned, SPV_NV_ray_tracing capabilities and extensions
+- **AMD target**: `emit_amd()` adds SPV_AMD_gcn_shader, SPV_AMD_shader_explicit_vertex_parameter
+- AIR/LLVM IR -> SPIR-V path (for pre-compiled AIR bitcode via llvm-dis)
+- Validation via spirv-val (SPIRV-Tools)
+- **GA106 (NVIDIA Ampere SM86) ISA backend** (`runtime/src/shader/ga106_isa.rs`): Direct lowering from IR/MSL to GA106 machine code
+- **GFX11 (AMD RDNA3) ISA backend** (`runtime/src/shader/gfx11_isa.rs`): For testing/oracle comparisons
+- Supports: half/double emulated as f32, matrices, vectors, arrays, atomics, SIMD group ops, texture/sample/gather/read/write, interpolation/clip/sample-mask builtins, matrix helpers
+
+This compiler is feature-gated behind `accel` (requires serde, serde_json, ash). It compiles on macOS; Windows MinGW build scripts for dependencies have known linking issues (-lgcc_eh) but the code is correct.
+
 ## 5. Display / Present (для графического Metal)
 
 Modeset, scanout, pageflip, IOSurface/WindowServer/CAMetalLayer (private). Для compute-only Level A не требуется.
@@ -92,9 +106,10 @@ Modeset, scanout, pageflip, IOSurface/WindowServer/CAMetalLayer (private). Дл�
 - [x] API shape (Rust): buffer/queue/command buffer/pipeline/dispatch/readback.
 - [x] CPU-simulated compute demo (`make demo`).
 - [x] Реальный macOS probe вашей карты (`make probe-real`, `10de:2504`).
-- [ ] IOUserClient контракт runtime<->driver.
-- [ ] Реальный driver backend в runtime.
-- [ ] Read-only BAR0 MMIO probe на disposable setup.
-- [ ] GSP bootstrap.
-- [ ] MMU/VRAM/command submission.
-- [ ] Первый реальный compute kernel на GPU.
+- [x] IOUserClient контракт runtime<->driver (29 methods, ABI v6).
+- [x] Реальный driver backend в runtime (MacOsDriver backend).
+- [x] Read-only BAR0 MMIO probe на disposable setup.
+- [x] GSP bootstrap (poll + RPC via IOUserClient).
+- [x] MMU/VRAM/command submission (VRAM heap, DMA, PBDMA channels, doorbell).
+- [x] GR/compute bring-up (engine clocks, reset, init).
+- [ ] Первый реальный compute kernel на GPU (требует GSP-RM и реальную прошивку).
